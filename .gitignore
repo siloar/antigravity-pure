@@ -1,0 +1,8 @@
+.DS_Store
+.scratch/
+PROJECT.md
+src/
+outputs/
+video-src/
+assets/audio/
+assets/images/bg_*.jpg
