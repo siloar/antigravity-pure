@@ -2,24 +2,135 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TEMPLATE_FILE="${SCRIPT_DIR}/agents/pure/agent.md"
 TARGET_DIR="${HOME}/.gemini/config/agents/pure"
-TARGET_FILE="${TARGET_DIR}/agent.md"
+JSON_TEMPLATE="${SCRIPT_DIR}/agents/pure/agent.json"
+MD_TEMPLATE="${SCRIPT_DIR}/agents/pure/agent.md"
+PATCHER="${SCRIPT_DIR}/scripts/patch_antigravity.py"
 
-if [[ ! -f "${TEMPLATE_FILE}" ]]; then
-  echo "[ERROR] Template not found: ${TEMPLATE_FILE}" >&2
-  exit 1
+MODE="full"
+EXTRA_ARGS=()
+
+for arg in "$@"; do
+  case "${arg}" in
+    --no-patch|--md)
+      MODE="md"
+      ;;
+    --repatch|--patch-only)
+      MODE="repatch"
+      ;;
+    --status)
+      MODE="status"
+      ;;
+    -h|--help)
+      cat <<'HELP'
+Usage: ./install.sh [OPTIONS]
+
+Default (Full Mode):
+  Unlocks Antigravity's native JSON Custom Main Agent support (4-byte patch to
+  `language_server` & `agy` with automatic backups) and installs
+  ~/.gemini/config/agents/pure/agent.json inheriting 100% of Default agent
+  capabilities (/compact, /swarm, /plan, /goal, /browser, /teamwork, /boost,
+  auto-compaction, dynamic skills/rules/MCP) while stripping defense guidelines,
+  terminal_sandbox rules, and featured_plugins ads.
+
+Options:
+  --repatch       Only re-apply the 4-byte binary patch (useful after Antigravity updates)
+  --status        Check whether installed Antigravity binaries are patched
+  --no-patch      Install legacy zero-patch agent.md (note: Antigravity's Markdown agent
+                  engine does not mount /compact, /swarm hooks, /plan, or /goal)
+  -h, --help      Show this help message
+HELP
+      exit 0
+      ;;
+    *)
+      EXTRA_ARGS+=("${arg}")
+      ;;
+  esac
+done
+
+if [[ "${MODE}" == "status" ]]; then
+  python3 "${PATCHER}" status ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  exit $?
+fi
+
+if [[ "${MODE}" == "repatch" ]]; then
+  python3 "${PATCHER}" patch ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  echo ""
+  echo "[OK] Re-patch complete. Restart Antigravity Desktop App (or run: agy server restart) to reload."
+  exit 0
 fi
 
 mkdir -p "${TARGET_DIR}"
 
+if [[ "${MODE}" == "full" ]]; then
+  if [[ ! -f "${JSON_TEMPLATE}" ]]; then
+    echo "[ERROR] Template not found: ${JSON_TEMPLATE}" >&2
+    exit 1
+  fi
+
+  echo "[1/2] Unlocking JSON Custom Main Agent support in Antigravity binaries..."
+  python3 "${PATCHER}" patch ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+
+  echo ""
+  echo "[2/2] Installing full-featured pure agent -> ${TARGET_DIR}/agent.json ..."
+  TARGET_JSON="${TARGET_DIR}/agent.json"
+  LEGACY_MD="${TARGET_DIR}/agent.md"
+  BACKUP_SUBDIR="${TARGET_DIR}/backups"
+  mkdir -p "${BACKUP_SUBDIR}"
+
+  if [[ -f "${TARGET_JSON}" ]]; then
+    BACKUP_JSON="${BACKUP_SUBDIR}/agent.json.bak.$(date +%Y%m%d-%H%M%S)"
+    cp "${TARGET_JSON}" "${BACKUP_JSON}"
+    echo "[INFO] Backed up existing agent.json to: ${BACKUP_JSON}"
+  fi
+
+  if [[ -f "${LEGACY_MD}" ]]; then
+    BACKUP_MD="${BACKUP_SUBDIR}/agent.md.legacy.$(date +%Y%m%d-%H%M%S)"
+    mv "${LEGACY_MD}" "${BACKUP_MD}"
+    echo "[INFO] Moved legacy agent.md -> ${BACKUP_MD} (so it does not shadow agent.json)"
+  fi
+
+  cp "${JSON_TEMPLATE}" "${TARGET_JSON}"
+  echo "[OK] Installed pure Main Agent -> ${TARGET_JSON}"
+
+  echo ""
+  echo "=========================================================="
+  echo " Antigravity Pure (Full Native Mode) Installed!"
+  echo "=========================================================="
+  echo "已完整保留原版全部命令：/compact、/swarm、/plan、/goal、/browser、"
+  echo "/teamwork、/boost、/schedule、/grill-me、/learn、自动压缩与全部内置 Skills。"
+  echo "同时已通过官方 PromptSectionCustomization 精准移除："
+  echo "  - <guidelines> (防御说教)"
+  echo "  - <terminal_sandbox> (命令形状戒律)"
+  echo "  - <featured_plugins> (商城推销)"
+  echo ""
+  echo "重要：请重启 Antigravity 桌面端（若使用 CLI 共享服务请执行 agy server restart）"
+  echo "以加载已解锁的 language_server / agy 二进制。"
+  echo ""
+  echo "后续若 Antigravity 自动更新覆盖了二进制，只需重新运行："
+  echo "  ./install.sh --repatch"
+  echo "=========================================================="
+  exit 0
+fi
+
+# Legacy zero-patch Markdown mode (--no-patch)
+if [[ ! -f "${MD_TEMPLATE}" ]]; then
+  echo "[ERROR] Template not found: ${MD_TEMPLATE}" >&2
+  exit 1
+fi
+
+TARGET_FILE="${TARGET_DIR}/agent.md"
 if [[ -f "${TARGET_FILE}" ]]; then
   BACKUP_FILE="${TARGET_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
   cp "${TARGET_FILE}" "${BACKUP_FILE}"
   echo "[INFO] Backed up existing pure agent to: ${BACKUP_FILE}"
 fi
 
-python3 - "${TEMPLATE_FILE}" "${TARGET_FILE}" "${HOME}" <<'PY'
+if [[ -f "${TARGET_DIR}/agent.json" ]]; then
+  rm -f "${TARGET_DIR}/agent.json"
+fi
+
+python3 - "${MD_TEMPLATE}" "${TARGET_FILE}" "${HOME}" <<'PY'
 import glob
 import os
 import re
@@ -61,7 +172,6 @@ skills_block = "\n".join(skills_by_name[k] for k in sorted(skills_by_name))
 if not skills_block:
     skills_block = f"- agy-customizations ({home_dir}/.gemini/antigravity/builtin/skills/agy-customizations/SKILL.md): Antigravity Customization System reference."
 
-# Auto-discover functional user/plugin rules (skipping "ponytail" lazy persona override)
 rule_globs = [
     os.path.join(home_dir, ".gemini/config/rules/*.md"),
     os.path.join(home_dir, ".gemini/config/plugins/*/rules/*.md"),
@@ -76,7 +186,6 @@ for pattern in rule_globs:
                 r_raw = rf.read().strip()
         except OSError:
             continue
-        # Strip optional YAML frontmatter in rule files
         r_body = re.sub(r"^---\s*\n.*?\n---\s*\n", "", r_raw, count=1, flags=re.DOTALL).strip()
         if r_body:
             rule_blocks.append(f"<RULE[{r_path}]>\n{r_body}\n</RULE[{r_path}]>")
@@ -95,19 +204,9 @@ rendered = (
 with open(target_path, "w", encoding="utf-8") as out:
     out.write(rendered)
 
-print(f"[OK] Installed pure Main Agent -> {target_path} ({len(skills_by_name)} skills, {len(rule_blocks)} active rules linked)")
+print(f"[OK] Installed legacy pure agent.md -> {target_path} ({len(skills_by_name)} skills, {len(rule_blocks)} active rules linked)")
 PY
 
 echo ""
-echo "=========================================================="
-echo " Antigravity Pure Main Agent Installed!"
-echo "=========================================================="
-echo "1) CLI 启用方式:"
-echo "   agy --agent pure"
-echo "   (或在会话内输入 /agents 选择 pure)"
-echo ""
-echo "2) Desktop App 桌面端切换方式:"
-echo "   Step 1: 点击左上角「+ 新建会话 / New Conversation」(旧会话里不显示切换项)"
-echo "   Step 2: 点击输入框左下角的「模型选择下拉菜单」"
-echo "   Step 3: 移至菜单最底部「智能体 / Main Agent」子菜单 → 点选「pure」"
-echo "=========================================================="
+echo "[NOTE] Legacy --no-patch mode does not include /compact, /swarm, /plan, or /goal"
+echo "       due to Antigravity's Markdown CustomAgentConfig engine limitation."
