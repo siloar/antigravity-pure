@@ -1038,6 +1038,12 @@ def extract_referenced_prompt_sections(agent_cfg: dict[str, Any]) -> list[str]:
                 add_name(add.get("insertAfterSection"))
                 add_name(add.get("insertBeforeSection"))
 
+    mixin_cfg = cfg.get("agentConfig", {}).get("mixinConfig")
+    if isinstance(mixin_cfg, dict):
+        for item in mixin_cfg.get("promptSections") or []:
+            if isinstance(item, dict):
+                add_name(item.get("builtinName"))
+
     return names
 
 
@@ -1267,19 +1273,44 @@ def doctor_check(
             continue
 
         loaded_agents.append((resolved_path, loaded))
-        surface = (
-            loaded.get("config", {})
-            .get("builtinAgent", {})
-            .get("defaultAgent", {})
-            .get("surface")
-        )
-        if surface == "AGENT_SURFACE_HUB":
-            print(f"[OK] Valid agent.json ({resolved_path}, surface=AGENT_SURFACE_HUB)")
+        cfg_obj = loaded.get("config", {})
+        agent_config = cfg_obj.get("agentConfig") if isinstance(cfg_obj, dict) else None
+        mixin_cfg = agent_config.get("mixinConfig") if isinstance(agent_config, dict) else None
+        if isinstance(mixin_cfg, dict):
+            prompt_secs = mixin_cfg.get("promptSections") or []
+            tool_names = {
+                t.get("name") for t in (mixin_cfg.get("tools") or []) if isinstance(t, dict)
+            }
+            pre_hooks = {
+                h.get("name") for h in (mixin_cfg.get("preInvocationHooks") or []) if isinstance(h, dict)
+            }
+            if prompt_secs and "swarm_manage" in tool_names and "context_summary" in pre_hooks:
+                print(
+                    f"[OK] Valid agent.json ({resolved_path}, mode=agentConfig, "
+                    f"native Swarm inheritance)"
+                )
+            else:
+                print(
+                    f"[WARN] agent.json ({resolved_path}) agentConfig.mixinConfig missing core "
+                    f"components (promptSections={len(prompt_secs)}, "
+                    f"swarm_manage={'swarm_manage' in tool_names}, "
+                    f"context_summary={'context_summary' in pre_hooks})"
+                )
         else:
-            print(
-                f"[WARN] agent.json surface is {surface!r} (expected 'AGENT_SURFACE_HUB'; "
-                f"omitting degrades to bare BASELINE)"
+            surface = (
+                cfg_obj.get("builtinAgent", {})
+                .get("defaultAgent", {})
+                .get("surface")
+                if isinstance(cfg_obj, dict)
+                else None
             )
+            if surface == "AGENT_SURFACE_HUB":
+                print(f"[OK] Valid agent.json ({resolved_path}, surface=AGENT_SURFACE_HUB)")
+            else:
+                print(
+                    f"[WARN] agent.json surface is {surface!r} (expected 'AGENT_SURFACE_HUB'; "
+                    f"omitting degrades to bare BASELINE)"
+                )
 
         sibling_md = resolved_path.parent / "agent.md"
         try:

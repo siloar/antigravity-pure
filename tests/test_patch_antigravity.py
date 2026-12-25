@@ -36,8 +36,19 @@ DEFAULT_RODATA = (
     b"templates/system_prompts/guidelines.tmpl\x00"
     b"templates/system_prompts/identity.tmpl\x00"
     b"templates/system_prompts/communication_style.tmpl\x00"
+    b"templates/system_prompts/artifacts.tmpl\x00"
+    b"templates/system_prompts/conversation_transcript.tmpl\x00"
+    b"templates/system_prompts/slash_commands.tmpl\x00"
+    b"templates/system_prompts/skills.tmpl\x00"
     b"terminal_sandbox\x00"
     b"featured_plugins\x00"
+    b"work_efficiently\x00"
+    b"messaging\x00"
+    b"mcp_servers\x00"
+    b"subagents\x00"
+    b"subagent_reminder\x00"
+    b"user_rules\x00"
+    b"user_information\x00"
 )
 
 
@@ -1070,6 +1081,19 @@ class TestDoctorChecks(unittest.TestCase):
             cfg = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(cfg.get("name"), p.parent.name)
             self.assertTrue((p.parent / "agent.md").is_file())
+            mixin = cfg["config"]["agentConfig"]["mixinConfig"]
+            builtin_secs = [s["builtinName"] for s in mixin["promptSections"] if "builtinName" in s]
+            custom_titles = [s["custom"]["title"] for s in mixin["promptSections"] if "custom" in s]
+            for removed in ("guidelines", "terminal_sandbox", "featured_plugins"):
+                self.assertNotIn(removed, builtin_secs)
+            for required in ("identity", "operating_principles", "communication_style"):
+                self.assertIn(required, custom_titles)
+            if p.parent.name == "pure-re":
+                self.assertIn("binary_analysis_methodology", custom_titles)
+            tool_names = {t["name"] for t in mixin["tools"]}
+            self.assertIn("swarm_manage", tool_names)
+            pre_hooks = {h["name"] for h in mixin["preInvocationHooks"]}
+            self.assertIn("context_summary", pre_hooks)
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -1078,7 +1102,28 @@ class TestDoctorChecks(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("agents/pure/agent.json", text)
         self.assertIn("agents/pure-re/agent.json", text)
+        self.assertIn("mode=agentConfig", text)
         self.assertIn("Prompt sections verified", text)
+
+    def test_doctor_agent_config_prompt_section_drift_returns_two(self) -> None:
+        bin_path = self.root / "language_server_ac_drift"
+        # Omit user_information from rodata -> MUST trigger drift (exit 2) for agentConfig
+        drifted_rodata = DEFAULT_RODATA.replace(b"user_information\x00", b"")
+        bin_path.write_bytes(
+            build_arm64_fixture(
+                fmt="elf",
+                pre_insns=[pa.ARM64_MOV_X0_1],
+                rodata_bytes=drifted_rodata,
+                extra_pcln_tail=b"",
+            )
+        )
+        pure_json = REPO_ROOT / "agents" / "pure" / "agent.json"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = pa.doctor_check([bin_path], agent_json=pure_json, config_path=self.config_json)
+        self.assertEqual(rc, 2)
+        self.assertIn("Prompt section drift", out.getvalue())
+        self.assertIn("user_information", out.getvalue())
 
     def test_doctor_auto_discovers_multiple_installed_agents(self) -> None:
         bin_path = self.root / "language_server_autodiscover"

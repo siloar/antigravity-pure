@@ -310,7 +310,7 @@ if [[ "${MODE}" == "full" ]]; then
   echo "已安装主智能体：${SELECTED_AGENTS[*]}"
   echo "已完整保留原版全部命令：/compact、/swarm、/plan、/goal、/browser、"
   echo "/teamwork、/boost、/schedule、/grill-me、/learn、自动压缩与全部内置 Skills。"
-  echo "同时已通过官方 PromptSectionCustomization 精准移除："
+  echo "并基于原生 agentConfig.mixinConfig 架构彻底剔除（含 /swarm Workers 原生继承）："
   echo "  - <guidelines> (防御说教)"
   echo "  - <terminal_sandbox> (命令形状戒律)"
   echo "  - <featured_plugins> (商城推销)"

@@ -1,6 +1,6 @@
 # Antigravity Pure (`pure`)
 
-> **一句话简介**：通过一个**版本自适应的微补丁（ARM64 4 字节 / x86_64 2 字节）**解锁 Google Antigravity 原生内置的 JSON Custom Main Agent（`agent.json`），直接基于官方 `builtinAgent.defaultAgent` + `promptSectionCustomizationConfig` 机制，**100% 无损保留原版全部命令（`/compact`、`/swarm`、`/plan`、`/goal`、`/browser`、`/teamwork`、`/boost`、自动上下文压缩及全部内置 Skills/MCP/Rules）**，同时**手术刀式剔除 `<guidelines>` 防御说教、`<terminal_sandbox>` 命令形状戒律与 `<featured_plugins>` 商城推销，重写 `<communication_style>` 消除被动追问冲突与软防御套话，并在 `<identity>` 后注入经研究校准的 7 项高主动性、低防御性 `<operating_principles>`**。
+> **一句话简介**：通过一个**版本自适应的微补丁（ARM64 4 字节 / x86_64 2 字节）**解锁 Google Antigravity 原生内置的 JSON Custom Main Agent（`agent.json`），直接采用官方 **`agentConfig.mixinConfig`（`DeclarativeComponentConfig`）** 声明式架构，**100% 无损保留原版全部命令（`/compact`、`/swarm`、`/plan`、`/goal`、`/browser`、`/teamwork`、`/boost`、自动上下文压缩及全部内置 Skills/MCP/Rules）**，不仅在主智能体中**彻底剔除 `<guidelines>` 防御说教、`<terminal_sandbox>` 命令形状戒律与 `<featured_plugins>` 商城推销**、重写 `<communication_style>` 并注入 7 项高主动性 `<operating_principles>`，更让 **`/swarm` Workers 原生克隆 `pure` / `pure-re` 的整套 Prompt 节（无需任何妥协规则或额外二进制注入）**。
 
 ![Antigravity Desktop App 切换至 pure 实拍图](assets/images/ui_switch_clean.png)
 
@@ -15,7 +15,10 @@
 - **`/browser` / `/teamwork` / `/boost` / `/computer`**：依赖 `builtin_agent_names`；
 - **`/automation` / `/plugin` / `/theme` 等内置 Skill 命令**：依赖 `builtin_skill_names`。
 
-而 Antigravity 内部其实已经完整实现了 **`agent.json`（`AgentScriptItem` protobuf）+ `builtinAgent.defaultAgent` + `cascadeConfig.plannerConfig.promptSectionCustomizationConfig`**，只是对外发行版在 `customizations.init` 里硬编码了一句 `newAgentsCustomization(false)` 把 `agent.json` 发现开关关掉了。
+而 Antigravity 内部其实已经完整实现了 **`agent.json`（`AgentScriptItem` protobuf）+ `agentConfig.mixinConfig`（`DeclarativeComponentConfig`）**，只是对外发行版在 `customizations.init` 里硬编码了一句 `newAgentsCustomization(false)` 把 `agent.json` 发现开关关掉了。
+
+> **为什么从 `builtinAgent.defaultAgent` + `promptSectionCustomizationConfig` 升级为 `agentConfig.mixinConfig`？**
+> 经二进制核验：`nativeswarm.Options.NewManageSwarmTool` 直接取主智能体的 `PlannerConfig.GetDeclarativeMixinConfig()`，随后 `nativeswarm.workerItem` 对其执行 `proto.Clone`（仅剔除 `subagents`/`subagent_reminder` 并追加 `swarm_worker`），而 `InheritSubagentCascadeConfig` 不会复制外层的 `promptSectionCustomizationConfig`。把 `pure` / `pure-re` 的定制节直接放进 `agentConfig.mixinConfig.promptSections` 后，**每个 `/swarm` Worker 都会原生 100% 克隆 `pure` / `pure-re` 提示词节，彻底杜绝 Swarm 回退原版保守 Prompt**，同时借助 `RESOLUTION_POLICY_IGNORE` 兼顾版本演进容错。
 
 本仓库的 [scripts/patch_antigravity.py](scripts/patch_antigravity.py) 通过**动态解析 Go 二进制内置的 `gopclntab` 符号表**（零硬编码偏移，跨版本自适应，校验唯一调用点），仅修改这一处布尔参数（**ARM64 4 字节**：`mov x0, xzr` / `movz x0, #0` → `mov x0, #1`；**x86_64 2 字节**：`xor eax, eax` → `mov al, 1`，亦兼容 5 字节 `mov eax, 0` 编码），原子备份原文件、在 macOS 上完整保留原始 `codesign` `Identifier` 与 Entitlements（如 `com.apple.security.cs.allow-jit`）重签名，并通过 `os.replace` 安全落盘。
 
@@ -29,9 +32,10 @@
 | **`/plan` / `/goal` / `/browser` / `/teamwork` / `/boost`** | ✅ 原生支持 | ❌ 缺失 | **✅ 100% 原生保留** |
 | **`/schedule` / `/grill-me` / `/learn` / `/theme` / `/plugin`** | ✅ 原生支持 | ⚠️ 仅基础快捷命令 | **✅ 100% 原生保留** |
 | **Skills / Rules / MCP / Artifacts / User Info** | 动态实时挂载 | 静态拼接进 Prompt | **✅ 100% 原生动态实时挂载**（无需重新扫描脚本） |
-| **`<guidelines>` 防御说教** | 原版常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
-| **`<terminal_sandbox>` 命令戒律** | 原版常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
-| **`<featured_plugins>` 商城硬广** | 原版常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
+| **Swarm Workers（`/swarm`）** | ❌ 原版保守 Prompt | ❌ 缺失 | **✅ 100% 原生继承 `pure` / `pure-re`**（`workerItem` 直接克隆 `DeclarativeMixinConfig`） |
+| **`<guidelines>` 防御说教** | 原版常驻 | 已剔除 | **0 字符（主 Agent 与 Swarm Workers 均彻底不存在）** |
+| **`<terminal_sandbox>` 命令戒律** | 原版常驻 | 已剔除 | **0 字符（主 Agent 与 Swarm Workers 均彻底不存在）** |
+| **`<featured_plugins>` 商城硬广** | 原版常驻 | 已剔除 | **0 字符（主 Agent 与 Swarm Workers 均彻底不存在）** |
 | **空白/仅思考回合容错** | 依赖默认行为 | 无 | **原生 `executorConfig` 启用空白续跑与思考回合容错** |
 | **终端执行策略** | 保守确认 | `commandExecutionPolicy: eager` | **`commandExecutionPolicy: eager`**（受 `UserSettings` 约束，见 `--doctor`） |
 
@@ -127,10 +131,10 @@ chmod +x install.sh uninstall.sh scripts/patch_antigravity.py
 
 | 执行上下文 | `promptSectionCustomizationConfig`（自定义 Prompt 节） | `commandExecutionPolicy` | 补充说明 |
 | :--- | :--- | :--- | :--- |
-| **主智能体（Main Agent `pure`）** | ✅ 完整生效 | ✅ 生效（受 `UserSettings` 叠加影响） | 同时生效 `executorConfig` 容错配置 |
-| **`self` 子智能体** | ✅ **完整继承** | ✅ 继承 | `SelfSpecFromCascadeConfig` 完整克隆父配置与工具/插件/Hooks |
-| **内置子智能体**（`browser`、`computer`、`teamwork`、`research` 等） | ❌ 回退至原版 Prompt 节 | ✅ 继承 | `InheritSubagentCascadeConfig` 不复制 `promptSectionCustomizationConfig` |
-| **Swarm Workers（`/swarm`）** | ❌ 回退至原版 Prompt 节 | ✅ 继承 | 继承独立用户规则（`~/.gemini/config/rules/`、工作区 `AGENTS.md`）与独立 `hooks.json`，但**不挂载**插件目录内的规则/MCP/Hooks |
+| **主智能体（Main Agent `pure` / `pure-re`）** | ✅ 完整生效 | ✅ 生效（受 `UserSettings` 叠加影响） | 同时生效 `executorConfig` 容错配置 |
+| **`self` / `pure` / `pure-re` 子智能体** | ✅ **完整继承** | ✅ 继承 | `self` 走 `SelfSpecFromCascadeConfig` 完整克隆；`pure`/`pure-re` 直接加载自身 `agent.json` |
+| **Swarm Workers（`/swarm`）** | ✅ **原生完整继承** | ✅ 继承 | `nativeswarm.workerItem` 直接 `proto.Clone` 主智能体的 `agentConfig.mixinConfig.promptSections`（零 `<guidelines>`，完整 7 原则与定制 `<identity>`/`<communication_style>`，且 `pure-re` 同步携带 `<binary_analysis_methodology>`）；插件规则仍不自动挂载 |
+| **内置专用子智能体**（`browser`、`computer`、`teamwork`、`research` 等） | ❌ 使用各自内置模板 | ✅ 继承 | `InheritSubagentCascadeConfig` 不覆盖其内置提示词；`pure` 原则已引导通用并行子任务优先派发 `self` / `pure` / `pure-re` |
 
 ### 3. macOS `.app` 签名封签与自动更新注意事项
 

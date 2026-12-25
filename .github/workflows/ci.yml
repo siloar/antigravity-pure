@@ -42,8 +42,19 @@ jobs:
               assert isinstance(data, dict), f"{p}: root must be an object"
               name = data.get("name")
               assert name == p.parent.name, f"{p}: name mismatch ({name!r} != {p.parent.name!r})"
-              surface = data["config"]["builtinAgent"]["defaultAgent"]["surface"]
-              assert surface == "AGENT_SURFACE_HUB", f"{p}: unexpected surface: {surface!r}"
+              mixin = data["config"]["agentConfig"]["mixinConfig"]
+              builtins = [s["builtinName"] for s in mixin["promptSections"] if "builtinName" in s]
+              customs = [s["custom"]["title"] for s in mixin["promptSections"] if "custom" in s]
+              for banned in ("guidelines", "terminal_sandbox", "featured_plugins"):
+                  assert banned not in builtins, f"{p}: unexpected banned section {banned!r}"
+              for req in ("identity", "operating_principles", "communication_style"):
+                  assert req in customs, f"{p}: missing custom section {req!r}"
+              tools = {t["name"] for t in mixin["tools"]}
+              assert "swarm_manage" in tools, f"{p}: missing swarm_manage tool"
+              pre_hooks = {h["name"] for h in mixin["preInvocationHooks"]}
+              assert "context_summary" in pre_hooks, f"{p}: missing context_summary hook"
+              stop_hooks = {h["name"] for h in mixin["stopHooks"]}
+              assert {"swarm_park_guard", "goal_stop"}.issubset(stop_hooks), f"{p}: missing stop hooks"
               policy = data["config"]["commandExecutionPolicy"]
               assert policy == "eager", f"{p}: unexpected commandExecutionPolicy: {policy!r}"
               md_path = p.parent / "agent.md"
