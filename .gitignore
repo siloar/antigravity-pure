@@ -1,8 +1,8 @@
+# OS / editor artifacts
 .DS_Store
-.scratch/
-PROJECT.md
-src/
-outputs/
-video-src/
-assets/audio/
-assets/images/bg_*.jpg
+Thumbs.db
+
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/

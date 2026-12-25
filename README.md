@@ -1,10 +1,10 @@
 # Antigravity Pure (`pure`)
 
-> **一句话简介**：通过一个**版本自适应的 4 字节微补丁**解锁 Google Antigravity 原生内置的 JSON Custom Main Agent（`agent.json`），直接基于官方 `builtinAgent.defaultAgent` + `promptSectionCustomizationConfig` 机制，**100% 无损保留原版全部命令（`/compact`、`/swarm`、`/plan`、`/goal`、`/browser`、`/teamwork`、`/boost`、自动上下文压缩及全部内置 Skills/MCP/Rules）**，同时**手术刀式剔除 `<guidelines>` 防御说教、`<terminal_sandbox>` 命令形状戒律与 `<featured_plugins>` 商城推销，并在 `<identity>` 后注入高开放度 `<operating_principles>`**。
+> **一句话简介**：通过一个**版本自适应的微补丁（ARM64 4 字节 / x86_64 2 字节）**解锁 Google Antigravity 原生内置的 JSON Custom Main Agent（`agent.json`），直接基于官方 `builtinAgent.defaultAgent` + `promptSectionCustomizationConfig` 机制，**100% 无损保留原版全部命令（`/compact`、`/swarm`、`/plan`、`/goal`、`/browser`、`/teamwork`、`/boost`、自动上下文压缩及全部内置 Skills/MCP/Rules）**，同时**手术刀式剔除 `<guidelines>` 防御说教、`<terminal_sandbox>` 命令形状戒律与 `<featured_plugins>` 商城推销，重写 `<communication_style>` 消除被动追问冲突，并在 `<identity>` 后注入经研究校准的 6 项高主动性 `<operating_principles>`**。
 
 ![Antigravity Desktop App 切换至 pure 实拍图](assets/images/ui_switch_clean.png)
 
-## 为什么升级为 `agent.json` + 4 字节解锁？
+## 为什么升级为 `agent.json` + 微补丁解锁？
 
 此前纯配置版通过 `~/.gemini/config/agents/pure/agent.md`（`excludeDefaultComponents: true`）实现，但在实际使用中存在一个 Antigravity 底层架构限制：**所有 Markdown 格式的 `agent.md` 在后端都会强制走 `CustomAgentConfig`（`getCustomAgentConfig`），而非原版 `buildDefaultAgent`**——即使关闭 `excludeDefaultComponents` 也无法挂载原版内置 Go Hooks 与内置子代理，导致以下原生能力缺失：
 
@@ -17,31 +17,40 @@
 
 而 Antigravity 内部其实已经完整实现了 **`agent.json`（`AgentScriptItem` protobuf）+ `builtinAgent.defaultAgent` + `cascadeConfig.plannerConfig.promptSectionCustomizationConfig`**，只是对外发行版在 `customizations.init` 里硬编码了一句 `newAgentsCustomization(false)` 把 `agent.json` 发现开关关掉了。
 
-本仓库的 [scripts/patch_antigravity.py](scripts/patch_antigravity.py) 通过**动态解析 Go 二进制内置的 `gopclntab` 符号表**（零硬编码偏移，跨版本自适应），仅修改这一处 **4 字节**参数（ARM64: `mov x0, xzr` → `mov x0, #1`；x86_64: `xor eax, eax` → `mov al, 1`），自动备份原文件、保留 macOS 原始 Entitlements（如 `com.apple.security.cs.allow-jit`）重签名，并通过原子替换（`os.replace`）安全落盘。
+本仓库的 [scripts/patch_antigravity.py](scripts/patch_antigravity.py) 通过**动态解析 Go 二进制内置的 `gopclntab` 符号表**（零硬编码偏移，跨版本自适应，校验唯一调用点），仅修改这一处布尔参数（**ARM64 4 字节**：`mov x0, xzr` / `movz x0, #0` → `mov x0, #1`；**x86_64 2 字节**：`xor eax, eax` → `mov al, 1`，亦兼容 5 字节 `mov eax, 0` 编码），原子备份原文件、在 macOS 上完整保留原始 `codesign` `Identifier` 与 Entitlements（如 `com.apple.security.cs.allow-jit`）重签名，并通过 `os.replace` 安全落盘。
 
-## 原版 `Default agent` vs. `pure`（完整版 `agent.json`）对比
+## 原版 `Default agent` vs. `pure`（v1.2 `agent.json`）对比
 
 | 维度 | 原版 `Default agent` | 旧版 `agent.md`（`--no-patch`） | 新版 `pure`（默认 `agent.json`） |
 | :--- | :--- | :--- | :--- |
-| **响应姿态与开放度** | 防御保守，倾向追问与说教 | 高开放度 `<operating_principles>` | **高开放度 `<operating_principles>`** + 升级版 `<identity>` |
+| **主动性与响应姿态** | 防御保守，遇不确定倾向追问 | v1.2 6 原则 + 重写 `<communication_style>` | **v1.2 6 原则 + `<identity>`/`<communication_style>` 重写** |
 | **`/compact` & 自动压缩** | ✅ 原生支持 | ❌ 缺失（无 `context_summary`） | **✅ 100% 原生保留** |
 | **`/swarm` 集群编排** | ✅ 原生支持 | ❌ 缺失（无 Swarm hooks） | **✅ 100% 原生保留**（含 4 工具 + 3 Hooks + Swarm Board） |
 | **`/plan` / `/goal` / `/browser` / `/teamwork` / `/boost`** | ✅ 原生支持 | ❌ 缺失 | **✅ 100% 原生保留** |
-| **`/schedule` / `/grill-me` / `/learn` / `/theme` / `/plugin`** | ✅ 原生支持 | ⚠️ 仅部分可用 | **✅ 100% 原生保留** |
+| **`/schedule` / `/grill-me` / `/learn` / `/theme` / `/plugin`** | ✅ 原生支持 | ⚠️ 仅基础快捷命令 | **✅ 100% 原生保留** |
 | **Skills / Rules / MCP / Artifacts / User Info** | 动态实时挂载 | 静态拼接进 Prompt | **✅ 100% 原生动态实时挂载**（无需重新扫描脚本） |
-| **`<guidelines>` 防御说教** | 1,069 chars 常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
-| **`<terminal_sandbox>` 命令戒律** | 3,178 chars 常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
-| **`<featured_plugins>` 商城硬广** | 4,315 chars 常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
-| **终端执行策略** | 保守确认 | `commandExecutionPolicy: eager` | **`commandExecutionPolicy: eager`** 果断直跑 |
+| **`<guidelines>` 防御说教** | 原版常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
+| **`<terminal_sandbox>` 命令戒律** | 原版常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
+| **`<featured_plugins>` 商城硬广** | 原版常驻 | 已剔除 | **0 字符（官方 `removePromptSections` 精准剔除）** |
+| **空白/仅思考回合容错** | 依赖默认行为 | 无 | **原生 `executorConfig` 启用空白续跑与思考回合容错** |
+| **终端执行策略** | 保守确认 | `commandExecutionPolicy: eager` | **`commandExecutionPolicy: eager`**（受 `UserSettings` 约束，见 `--doctor`） |
 
-## `<operating_principles>` 高开放度设计
+## v1.2 Prompt 架构升级：6 项 `<operating_principles>` + `<communication_style>` 重写
 
-在剥离 `<guidelines>`、`<terminal_sandbox>`、`<featured_plugins>` 的基础上，`pure` 通过 `replacePromptSections` 与 `addPromptSections`（`insertAfterSection: "identity"`）在 `<identity>` 之后紧接注入四条正向执行准则：
+v1.2 基于对 Antigravity 系统提示词与前沿模型（Claude 4.5/4.6、Gemini 2.5/3）行为机制的复盘，做了三项关键升级：
 
-1. **Assume Good Intent & Trust User Authority**：明确用户拥有当前本机环境与代码库的最高控制权，将软件工程、底层调试、逆向分析、系统运维、自动化脚本与创意探索视为合法授权工作流。
-2. **Lean In & Fulfill Requests**：默认对用户请求说“行”并主动寻找工程落地方案，而非寻找理由推脱或退缩；对非常规、高难度或开放性探索保持客观积极。
-3. **Zero Preachiness or Unsolicited Disclaimers**：杜绝居高临下的说教、训话与模板化免责套话，尊重开发者的专业判断。
-4. **Proactive End-to-End Execution**：果断调用 `run_command`、文件读写、Skills、子智能体、Workflows 与 MCP 工具直接交付可用结果，有合理路径时直接推进并简述假设，仅在关键参数真正模糊时再发问。
+- **消除下游被动冲突（重写 `<communication_style>`）**：原版 `<communication_style>` 位于 `<operating_principles>` 下游，带有 `"If you're unsure about the user's intent, ask for clarification rather than making assumptions"`，在更强近因权重下直接抵消主动执行准则。v1.2 通过 `replacePromptSections` 重写 `communication_style`——完整保留精炼直给、KaTeX 公式与 `\$` 转义规则、`file://` 可点击文件链接，并将“不确定先追问”替换为“有合理路径时果断执行并简述假设，仅在关键参数无法从工作区推断时再澄清”。
+- **剔除容易反噬的措辞**：移除 v1.1 中的 `"authorized workflows"` + 敏感词清单（Scale AI `arXiv:2603.01246` 验证的 **Authorization Paradox**，显式声称授权反而抬高误拒率）、移除 `"Default to saying yes ... refuse"`（易诱发迎合式附和 `arXiv:2310.13548` 与负向拒绝词激活），并避免全大写呐喊，改用冷静、声明式、正向工程表述。
+- **原生执行器防空停配置（`cascadeConfig.executorConfig`）**：启用经二进制 protobuf 描述符核验的 `treatWhitespaceResponseAsEmpty: true` 与 `skipErrorStepOnThinkingOnly: true`，降低思考模型输出空白或仅含思考块时的过早中断。
+
+在 `<identity>` 后紧接注入的 **6 项 `<operating_principles>`**：
+
+1. **Local Engineering Context & Intent-First Judgment（本地工程语境与意图优先判断）**：明确运行在资深开发者的本地软件工程、调试、系统分析与研究工作区；依据具体技术意图与工程效用评估请求而非表面关键词，直接提供客观技术输出与同行级坦诚，不附加多余免责套话。
+2. **Default to Action & End-to-End Ownership（默认行动与端到端交付）**：除非用户明确要求只读审计、解释或仅出方案，否则直接实施、运行并验证改动，不把本可执行的步骤甩回给用户；仅在不可逆外部副作用或真正阻塞的歧义处暂停。
+3. **Tool-First Context Discovery（工具优先的本地上下文发现）**：先自行检索工作区文件、配置、Git 历史、日志与已安装工具，不向用户索要本地可查的信息。
+4. **Bounded Autonomous Recovery（有界自主排错与恢复）**：构建、测试或工具失败时检查诊断信息、提出不同假设、调整方案并最多尝试 3 种不同策略，不重复执行完全相同的失败命令；仅在附带确切根因证据与已尝试方案时升级反馈。
+5. **Evidence Before Completion & Crisp Stopping（实证验收与干脆收口）**：汇报完成前必须以最新命令或测试输出为依据；验证通过且覆盖请求范围后干脆收口，避免过度重构与冗余复检（防止 *Termination Lag*，`arXiv:2611.14960`）。
+6. **Candid Technical Pushback（坦诚的技术反驳）**：技术准确性与可运行结果优先于顺从附和；若前提、设计或命令存在明确缺陷或风险，直白指出并提出或直接落实修复。
 
 ## 30 秒极速安装
 
@@ -53,26 +62,62 @@ chmod +x install.sh uninstall.sh scripts/patch_antigravity.py
 ```
 
 执行 `./install.sh` 会自动完成：
-1. 扫描本机已安装的 Antigravity Desktop `language_server` 与 `agy` CLI，备份原版二进制到 `~/.gemini/config/agents/pure/backups/`，执行 4 字节解锁并在 macOS 上保留原 Entitlements 自动重签；
-2. 安装 `~/.gemini/config/agents/pure/agent.json`（若存在旧版 `agent.md` 会自动移入备份目录，防止遮蔽 `agent.json`）。
+1. 扫描本机已安装的 Antigravity Desktop `language_server` 与 `agy` CLI，原子备份原版二进制到 `~/.gemini/config/agents/pure/backups/`，执行微补丁解锁并在 macOS 上保留原始 `Identifier` 与 Entitlements 自动重签（支持通过 `sudo ./install.sh` 正确写入原用户的 `SUDO_USER` 家目录）；
+2. 安装 `~/.gemini/config/agents/pure/agent.json`（若存在旧版 `agent.md` 会自动移入 `backups/` 防止遮蔽 `agent.json`），并输出一次安装后 `doctor` 健康摘要。
 
 > **重要**：首次安装（或重新打补丁）后，请**重启 Antigravity 桌面端**；如使用 CLI 共享服务，执行 `agy server restart` 使新二进制生效。
 
-### 常用维护命令
+### 常用维护与诊断命令
 
 ```bash
-# 检查当前 language_server / agy 的补丁状态
+# 全面体检（推荐）：校验补丁状态、macOS codesign Identifier、Prompt 节漂移与 config.json 权限冲突
+./install.sh --doctor
+
+# 快速查看当前 language_server / agy 的补丁与签名状态
 ./install.sh --status
 
-# Antigravity 客户端或 CLI 自动更新覆盖二进制后，一键重新解锁
+# Antigravity 客户端或 CLI 自动更新覆盖二进制后，一键重新解锁（亦可修复旧版损坏的 codesign Identifier）
 ./install.sh --repatch
 
-# 如确实不想修改任何二进制，可安装旧版零补丁 agent.md（不含 /compact、/swarm、/plan、/goal）
+# 仅针对指定二进制路径检查或打补丁
+./install.sh --doctor --target /Applications/Antigravity.app/Contents/Resources/bin/language_server
+
+# 如确实不想修改任何二进制，可安装零补丁 agent.md 降级版（不含 /compact、/swarm、/plan、/goal）
 ./install.sh --no-patch
 
-# 一键彻底卸载并从备份无损还原原版二进制
+# 一键安全卸载并还原原版二进制（还原失败时自动保留 backups/ 防止丢备份；附加 --purge-backups 可一并清理旧配置备份）
 ./uninstall.sh
 ```
+
+#### `./install.sh --doctor` 体检项说明
+
+- **二进制补丁与签名完整性**：核验所有已发现的 `language_server` / `agy` 是否已解锁，以及 macOS `codesign` 是否保留原始 `Identifier`（若检测到旧版补丁遗留的 `.`-前缀损坏标识，提示用 `./install.sh --repatch` 原地修复）。
+- **Prompt Section 漂移检查**：将 `agent.json` 中 `removePromptSections` / `replacePromptSections` 引用的全部节名（`guidelines`、`terminal_sandbox`、`featured_plugins`、`identity`、`communication_style`）与当前本地二进制做只读核验，防止上游改名导致配置静默失效。
+- **`~/.gemini/config/config.json`（`UserSettings`）与 `eager` 覆盖检查**：Antigravity 的 `settings.ApplySettingsToConfig` 在 `agent.json` **之后**合并生效，因此 `config.json` 中的 `permissionPreset`、`autoExecutionPolicy`、`enableTerminalSandbox` 或 `secureModeEnabled` 会静默覆盖 `agent.json` 里的 `commandExecutionPolicy: "eager"`。`--doctor` 会只读审计这些配置并提示冲突与推荐项，不会主动修改你的 `config.json`。
+
+## 能力边界与继承说明
+
+### 1. 运行形态对比（Desktop vs. `agy` CLI vs. `--no-patch`）
+
+| 运行形态 | 配置入口 | 原生命令（`/compact` / `/swarm` / `/plan` / `/goal`） | 关键细节与差异 |
+| :--- | :--- | :--- | :--- |
+| **Desktop App（推荐）** | `agent.json`（`AGENT_SURFACE_HUB`） | ✅ 100% 完整保留 | 需重启桌面端并在 **`+ 新建会话`** 中切换至 `pure` |
+| **`agy` CLI** | `agent.json`（`agy --agent pure`） | ✅ 100% 完整保留 | 需同时解锁 `agy` 二进制并执行 `agy server restart`；因保持 `AGENT_SURFACE_HUB`，仅跳过 CLI 专属 `cli_overrides` 终端微调节 |
+| **`--no-patch` 降级模式** | `agent.md`（零二进制改动） | ❌ 缺失（Markdown 引擎不挂载内置 Go Hooks / 子代理） | 已同步 v1.2 六原则、`<communication_style>` 与 `<work_efficiently>`，且 `<slash_commands>` 仅保留该模式下真实可用的快捷命令 |
+
+### 2. 子智能体与 Swarm 继承边界
+
+| 执行上下文 | `promptSectionCustomizationConfig`（自定义 Prompt 节） | `commandExecutionPolicy` | 补充说明 |
+| :--- | :--- | :--- | :--- |
+| **主智能体（Main Agent `pure`）** | ✅ 完整生效 | ✅ 生效（受 `UserSettings` 叠加影响） | 同时生效 `executorConfig` 容错配置 |
+| **`self` 子智能体** | ✅ **完整继承** | ✅ 继承 | `SelfSpecFromCascadeConfig` 完整克隆父配置与工具/插件/Hooks |
+| **内置子智能体**（`browser`、`computer`、`teamwork`、`research` 等） | ❌ 回退至原版 Prompt 节 | ✅ 继承 | `InheritSubagentCascadeConfig` 不复制 `promptSectionCustomizationConfig` |
+| **Swarm Workers（`/swarm`）** | ❌ 回退至原版 Prompt 节 | ✅ 继承 | 继承独立用户规则（`~/.gemini/config/rules/`、工作区 `AGENTS.md`）与独立 `hooks.json`，但**不挂载**插件目录内的规则/MCP/Hooks |
+
+### 3. macOS `.app` 签名封签与自动更新注意事项
+
+- **首次启动优先于打补丁**：修改 `Contents/Resources/bin/language_server` 时，脚本会保留其原始 `Identifier` 与 Entitlements 做 ad-hoc 重签，但外层 `/Applications/Antigravity.app` 的整包签名封签（sealed resource）会随之失效。**新下载或刚覆盖安装的 Antigravity Desktop 请先正常启动一次通过 Gatekeeper 校验，再运行 `./install.sh`**。
+- **自动更新后一键恢复**：Antigravity 客户端或 `agy` CLI 自动更新会覆盖已解锁二进制（`agy` 更新较频繁）；如发现 `pure` 入口消失或 `--doctor` / `--status` 提示 `[UNPATCHED]`，运行 `./install.sh --repatch` 并重启客户端 / 执行 `agy server restart` 即可秒级恢复。
 
 ## 切换与使用方法
 
@@ -85,7 +130,7 @@ chmod +x install.sh uninstall.sh scripts/patch_antigravity.py
 3. **滑到弹出菜单最底部「查看用量」正下方的 `智能体 / Main Agent` 一栏**，在右侧子菜单点选 **`pure`**；
 4. 切换成功后，输入框左下角会常驻 **`pure` 徽章**，输入 `/` 即可看到完整的 `/compact`、`/swarm`、`/plan`、`/goal`、`/browser`、`/teamwork`、`/boost`、`/theme`、`/plugin` 等全部原版命令。
 
-> **注意**：在安装/升级到 `agent.json` **之前**已经创建的旧对话会把旧配置（原 `agent.md`）固化在会话记录中，即使重启客户端也不会变成新版命令列表；请务必在 **`+ 新建会话`** 中测试与使用。
+> **注意**：在安装/升级到 `agent.json` **之前**已经创建的旧对话会把旧配置固化在会话记录中，即使重启客户端也不会变成新版配置；请务必在 **`+ 新建会话`** 中测试与使用。
 
 ### 2. `agy` CLI 命令行
 
@@ -104,14 +149,15 @@ agy --agent pure
 
 ```text
 .
-├── agents/pure/agent.json           # 基于原生 builtinAgent + promptSectionCustomizationConfig 的完整 pure 主智能体
-├── agents/pure/agent.md             # 旧版零补丁 Markdown 模板（./install.sh --no-patch 使用）
-├── scripts/patch_antigravity.py     # 动态解析 gopclntab 的 4 字节解锁 / 还原 / 状态检测工具（支持 macOS & Linux）
+├── agents/pure/agent.json            # 基于原生 builtinAgent + promptSectionCustomizationConfig 的完整 pure 主智能体
+├── agents/pure/agent.md              # 零补丁 Markdown 兼容模板（./install.sh --no-patch 使用）
+├── scripts/patch_antigravity.py      # 动态解析 gopclntab 的微补丁（ARM64 4B / x86_64 2B）/ 还原 / status / doctor 工具
+├── tests/                            # 合成 Mach-O / ELF 二进制与 doctor/patcher 单元测试
 ├── assets/images/ui_switch_clean.png # 桌面客户端切换入口实拍导览图
-├── install.sh                       # 一键解锁与安装脚本（支持 --repatch / --status / --no-patch）
-├── uninstall.sh                     # 一键还原原版二进制与无痕卸载脚本
-├── LICENSE                          # MIT 开源协议
-└── README.md                        # 项目说明文档
+├── install.sh                        # 一键解锁与安装脚本（支持 --doctor / --repatch / --status / --no-patch / --target）
+├── uninstall.sh                      # 安全还原原版二进制与卸载脚本（支持 --purge-backups）
+├── LICENSE                           # MIT 开源协议
+└── README.md                         # 项目说明文档
 ```
 
 ## License
