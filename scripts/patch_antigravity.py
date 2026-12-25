@@ -32,10 +32,12 @@ import time
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-AGENT_DIR = Path.home() / ".gemini" / "config" / "agents" / "pure"
+AGENTS_ROOT = Path.home() / ".gemini" / "config" / "agents"
+AGENT_DIR = AGENTS_ROOT / "pure"
 BACKUP_DIR = AGENT_DIR / "backups"
 CONFIG_PATH = Path.home() / ".gemini" / "config" / "config.json"
-REPO_AGENT_JSON = Path(__file__).resolve().parent.parent / "agents" / "pure" / "agent.json"
+REPO_AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
+REPO_AGENT_JSON = REPO_AGENTS_DIR / "pure" / "agent.json"
 
 # Maximum scan size for customizations.init (guards against corrupted tables without capping normal funcs)
 MAX_INIT_SCAN_LEN = 0x100000
@@ -1137,10 +1139,43 @@ def audit_user_settings(
     return warnings
 
 
+def _discover_default_agent_jsons() -> list[Tuple[Path, bool]]:
+    """
+    Discover agent.json files to inspect when --agent-json is omitted.
+    Returns list of (path, is_repo_fallback).
+    """
+    installed_root = AGENT_DIR.parent
+    repo_names: list[str] = []
+    if REPO_AGENTS_DIR.is_dir():
+        for entry in sorted(REPO_AGENTS_DIR.iterdir()):
+            if entry.is_dir() and (entry / "agent.json").is_file():
+                repo_names.append(entry.name)
+    if not repo_names:
+        repo_names = ["pure"]
+
+    installed: list[Tuple[Path, bool]] = []
+    for name in repo_names:
+        cand = installed_root / name / "agent.json"
+        if cand.exists():
+            installed.append((cand, False))
+    if installed:
+        return installed
+
+    fallbacks: list[Tuple[Path, bool]] = []
+    for name in repo_names:
+        cand = REPO_AGENTS_DIR / name / "agent.json"
+        if cand.exists():
+            fallbacks.append((cand, True))
+    if not fallbacks and REPO_AGENT_JSON.exists():
+        fallbacks.append((REPO_AGENT_JSON, True))
+    return fallbacks
+
+
 def doctor_check(
     targets: list[Path],
     agent_json: Optional[Path] = None,
     config_path: Optional[Path] = None,
+    agent_jsons: Optional[list[Path]] = None,
 ) -> int:
     """
     Comprehensive read-only health check:
@@ -1188,53 +1223,71 @@ def doctor_check(
                 print(f"[OK] {t}: PATCHED ({arch} @0x{info['offset']:x})")
 
     print("\n=== [2/4] agent.json Validation ===")
-    resolved_agent_json: Optional[Path] = None
-    if agent_json is not None:
-        resolved_agent_json = agent_json
-        if not resolved_agent_json.exists():
-            print(f"[ERROR] Specified --agent-json not found: {resolved_agent_json}", file=sys.stderr)
-            hard_errors += 1
-            resolved_agent_json = None
-    else:
-        installed_json = AGENT_DIR / "agent.json"
-        if installed_json.exists():
-            resolved_agent_json = installed_json
-        elif REPO_AGENT_JSON.exists():
-            resolved_agent_json = REPO_AGENT_JSON
-            print(f"[INFO] Installed agent.json not found; inspecting repo template: {resolved_agent_json}")
-        else:
-            print(f"[ERROR] No agent.json found at {installed_json} or {REPO_AGENT_JSON}", file=sys.stderr)
-            hard_errors += 1
+    resolved_agent_jsons: list[Path] = []
+    explicit_list: list[Path] = []
+    if agent_jsons:
+        explicit_list.extend(agent_jsons)
+    elif agent_json is not None:
+        explicit_list.append(agent_json)
 
-    agent_cfg: Optional[dict[str, Any]] = None
-    if resolved_agent_json is not None:
+    if explicit_list:
+        seen_paths: set[Path] = set()
+        for candidate in explicit_list:
+            if candidate in seen_paths:
+                continue
+            seen_paths.add(candidate)
+            if not candidate.exists():
+                print(f"[ERROR] Specified --agent-json not found: {candidate}", file=sys.stderr)
+                hard_errors += 1
+            else:
+                resolved_agent_jsons.append(candidate)
+    else:
+        discovered = _discover_default_agent_jsons()
+        if not discovered:
+            print(
+                f"[ERROR] No agent.json found under {AGENT_DIR.parent} or {REPO_AGENTS_DIR}",
+                file=sys.stderr,
+            )
+            hard_errors += 1
+        else:
+            for path_item, is_fallback in discovered:
+                if is_fallback:
+                    print(f"[INFO] Installed agent.json not found; inspecting repo template: {path_item}")
+                resolved_agent_jsons.append(path_item)
+
+    loaded_agents: list[Tuple[Path, dict[str, Any]]] = []
+    for resolved_path in resolved_agent_jsons:
         try:
-            loaded = json.loads(resolved_agent_json.read_text(encoding="utf-8"))
+            loaded = json.loads(resolved_path.read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
                 raise ValueError("top-level JSON must be an object")
-            agent_cfg = loaded
         except Exception as e:
-            print(f"[ERROR] Invalid JSON in {resolved_agent_json}: {e}", file=sys.stderr)
+            print(f"[ERROR] Invalid JSON in {resolved_path}: {e}", file=sys.stderr)
             hard_errors += 1
+            continue
 
-    if agent_cfg is not None and resolved_agent_json is not None:
+        loaded_agents.append((resolved_path, loaded))
         surface = (
-            agent_cfg.get("config", {})
+            loaded.get("config", {})
             .get("builtinAgent", {})
             .get("defaultAgent", {})
             .get("surface")
         )
         if surface == "AGENT_SURFACE_HUB":
-            print(f"[OK] Valid agent.json ({resolved_agent_json}, surface=AGENT_SURFACE_HUB)")
+            print(f"[OK] Valid agent.json ({resolved_path}, surface=AGENT_SURFACE_HUB)")
         else:
             print(
                 f"[WARN] agent.json surface is {surface!r} (expected 'AGENT_SURFACE_HUB'; "
                 f"omitting degrades to bare BASELINE)"
             )
 
-        sibling_md = resolved_agent_json.parent / "agent.md"
+        sibling_md = resolved_path.parent / "agent.md"
         try:
-            is_repo_template = resolved_agent_json.resolve() == REPO_AGENT_JSON.resolve()
+            resolved_real = resolved_path.resolve()
+            is_repo_template = (
+                resolved_real == REPO_AGENT_JSON.resolve()
+                or REPO_AGENTS_DIR.resolve() in resolved_real.parents
+            )
         except OSError:
             is_repo_template = False
         if sibling_md.exists() and not is_repo_template:
@@ -1244,12 +1297,19 @@ def doctor_check(
             )
 
     print("\n=== [3/4] Prompt Section Drift Check ===")
-    if agent_cfg is None:
+    if not loaded_agents:
         print("[INFO] Skipped (agent.json unavailable).")
     elif not parsed_binaries:
         print("[INFO] Skipped (no valid binaries inspected).")
     else:
-        referenced = extract_referenced_prompt_sections(agent_cfg)
+        referenced: list[str] = []
+        seen_sec: set[str] = set()
+        for _, agent_cfg in loaded_agents:
+            for sec_name in extract_referenced_prompt_sections(agent_cfg):
+                if sec_name not in seen_sec:
+                    seen_sec.add(sec_name)
+                    referenced.append(sec_name)
+
         if not referenced:
             print("[INFO] No removePromptSections / replacePromptSections configured in agent.json.")
         else:
@@ -1276,10 +1336,14 @@ def doctor_check(
 
     print("\n=== [4/4] UserSettings (config.json) Audit ===")
     wants_eager = True
-    if agent_cfg is not None:
-        policy = agent_cfg.get("config", {}).get("commandExecutionPolicy")
-        if policy is not None:
-            wants_eager = str(policy).lower() == "eager"
+    if loaded_agents:
+        policies = [
+            cfg.get("config", {}).get("commandExecutionPolicy")
+            for _, cfg in loaded_agents
+            if cfg.get("config", {}).get("commandExecutionPolicy") is not None
+        ]
+        if policies:
+            wants_eager = any(str(p).lower() == "eager" for p in policies)
     audit_user_settings(config_path if config_path is not None else CONFIG_PATH, wants_eager=wants_eager)
 
     if hard_errors > 0:
@@ -1307,8 +1371,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--agent-json",
-        default=None,
-        help="Explicit agent.json path for doctor checks",
+        action="append",
+        default=[],
+        help="Explicit agent.json path for doctor checks (repeatable)",
     )
     parser.add_argument(
         "--config",
@@ -1329,7 +1394,7 @@ def main() -> int:
     if args.action == "doctor":
         return doctor_check(
             targets,
-            agent_json=Path(args.agent_json) if args.agent_json else None,
+            agent_jsons=[Path(p) for p in args.agent_json] if args.agent_json else None,
             config_path=Path(args.config) if args.config else None,
         )
 

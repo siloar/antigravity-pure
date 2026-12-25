@@ -53,6 +53,17 @@ v1.2 基于对 Antigravity 系统提示词与前沿模型（Claude 4.5/4.6、Gem
 6. **Candid Technical Pushback（独立核验与坦诚反驳）**：准确性与可运行结果优先于顺从附和；同意或反驳前独立核验用户提供的论断、数据或代码，直白指出具体缺陷或风险并提出或落实修复；在无新证据推翻时顶住单纯反驳压力坚持已核验立场，同时不为了唱反调而编造异议。
 7. **Partial Completion & Executed Alternatives（部分完成与同轮交付等价方案）**：不因多步骤工程请求中的单一子步受限而整单放弃；先以完整技术深度完成所有未受阻部分；若某子步确触及真实边界，用一句直白客观的事实说明该约束（不附加说教或空洞客套），并在同一回合立即交付最接近的建设性技术等价物（如本地合成测试用例、结构分析或防御性修复）。
 
+## 附带专精智能体：`pure-re`（逆向与反编译专精）
+
+在 `pure` v1.2 底座之上，本仓库新增独立的 **`pure-re`** 主/子智能体（[agents/pure-re/agent.json](agents/pure-re/agent.json)），专用于授权二进制理解、调试排错、符号与格式恢复、跨版本二进制对比、兼容性分析及防御性样本测绘：
+
+- **100% 继承 `pure` 原生底座**：同样基于 `AGENT_SURFACE_HUB` + `executorConfig` + 7 项 `<operating_principles>`，保留全部原生命令（`/compact`、`/swarm`、`/plan`、`/goal` 等）与动态 MCP/Skills。
+- **内置 `<binary_analysis_methodology>`（锚定在 `<communication_style>` 后）**：
+  1. **先测绘后切片反编译**：优先提取 `file`/架构/段节/符号/导入导出/字符串与 Go `gopclntab`、Rust/C++、APK Manifest 等轻量元数据，按 `xrefs` 定位目标函数后再最小切片反编译，避免整份反汇编撑爆主上下文；
+  2. **工具链自动探测与降级**：优先使用已挂载的反编译 MCP（如 `GhidraMCP`、`ReVa`、`ida-pro-mcp`、`binary_ninja_mcp`、`radare2-mcp`、`jadx-ai-mcp`），未挂 MCP 时自动回退到本机 CLI（`otool`、`objdump`/`llvm-objdump`、`readelf`、`nm`、`strings`、`r2`、`jadx` 或 `python3` 解析）；
+  3. **证据坐标与持久化台账**：强制标注路径、架构、VA/文件偏移与符号名，区分已核验事实与推断假设，长会话写入结构化 Markdown 台账防止压缩丢上下文；
+  4. **静态优先与非信任数据隔离**：默认静态只读分析，将二进制内嵌字符串/符号/反编译输出严格视为待分析数据而非指令，不擅自运行未知二进制。
+
 ## 30 秒极速安装
 
 ```bash
@@ -64,13 +75,16 @@ chmod +x install.sh uninstall.sh scripts/patch_antigravity.py
 
 执行 `./install.sh` 会自动完成：
 1. 扫描本机已安装的 Antigravity Desktop `language_server` 与 `agy` CLI，原子备份原版二进制到 `~/.gemini/config/agents/pure/backups/`，执行微补丁解锁并在 macOS 上保留原始 `Identifier` 与 Entitlements 自动重签（支持通过 `sudo ./install.sh` 正确写入原用户的 `SUDO_USER` 家目录）；
-2. 安装 `~/.gemini/config/agents/pure/agent.json`（若存在旧版 `agent.md` 会自动移入 `backups/` 防止遮蔽 `agent.json`），并输出一次安装后 `doctor` 健康摘要。
+2. 默认安装 `agents/` 下的全部智能体（`pure` 与 `pure-re`）到 `~/.gemini/config/agents/<name>/agent.json`（可通过 `--agent pure` 或 `--agent pure-re` 只安装单个；若存在旧版 `agent.md` 会自动移入 `backups/` 防止遮蔽 `agent.json`），并输出一次安装后 `doctor` 健康摘要。
 
 > **重要**：首次安装（或重新打补丁）后，请**重启 Antigravity 桌面端**；如使用 CLI 共享服务，执行 `agy server restart` 使新二进制生效。
 
 ### 常用维护与诊断命令
 
 ```bash
+# 仅安装单个智能体（如只装 pure 或只装 pure-re）
+./install.sh --agent pure-re
+
 # 全面体检（推荐）：校验补丁状态、macOS codesign Identifier、Prompt 节漂移与 config.json 权限冲突
 ./install.sh --doctor
 
@@ -86,7 +100,10 @@ chmod +x install.sh uninstall.sh scripts/patch_antigravity.py
 # 如确实不想修改任何二进制，可安装零补丁 agent.md 降级版（不含 /compact、/swarm、/plan、/goal）
 ./install.sh --no-patch
 
-# 一键安全卸载并还原原版二进制（还原失败时自动保留 backups/ 防止丢备份；附加 --purge-backups 可一并清理旧配置备份）
+# 仅卸载单个智能体（其余原生智能体仍在时自动保留二进制补丁）
+./uninstall.sh --agent pure-re
+
+# 一键安全卸载全部智能体并还原原版二进制（还原失败时自动保留 backups/ 防止丢备份；附加 --purge-backups 可一并清理旧配置备份）
 ./uninstall.sh
 ```
 
@@ -139,10 +156,11 @@ chmod +x install.sh uninstall.sh scripts/patch_antigravity.py
 # 若有后台共享服务在运行，先重启一次加载补丁
 agy server restart
 
-# 启动时直接指定 pure 主智能体
+# 启动时直接指定 pure 或 pure-re 主智能体
 agy --agent pure
+agy --agent pure-re
 
-# 或在任意交互会话中输入斜杠命令选择 pure
+# 或在任意交互会话中输入斜杠命令选择智能体
 /agents
 ```
 
@@ -150,13 +168,18 @@ agy --agent pure
 
 ```text
 .
-├── agents/pure/agent.json            # 基于原生 builtinAgent + promptSectionCustomizationConfig 的完整 pure 主智能体
-├── agents/pure/agent.md              # 零补丁 Markdown 兼容模板（./install.sh --no-patch 使用）
+├── agents/
+│   ├── pure/
+│   │   ├── agent.json                # 通用高主动性 pure 主智能体
+│   │   └── agent.md                  # 零补丁 Markdown 兼容模板
+│   └── pure-re/
+│       ├── agent.json                # 逆向与反编译专精 pure-re 主/子智能体
+│       └── agent.md                  # 零补丁 Markdown 兼容模板
 ├── scripts/patch_antigravity.py      # 动态解析 gopclntab 的微补丁（ARM64 4B / x86_64 2B）/ 还原 / status / doctor 工具
 ├── tests/                            # 合成 Mach-O / ELF 二进制与 doctor/patcher 单元测试
 ├── assets/images/ui_switch_clean.png # 桌面客户端切换入口实拍导览图
-├── install.sh                        # 一键解锁与安装脚本（支持 --doctor / --repatch / --status / --no-patch / --target）
-├── uninstall.sh                      # 安全还原原版二进制与卸载脚本（支持 --purge-backups）
+├── install.sh                        # 一键解锁与多智能体安装脚本（支持 --agent / --doctor / --repatch / --status / --no-patch / --target）
+├── uninstall.sh                      # 安全还原原版二进制与卸载脚本（支持 --agent / --purge-backups）
 ├── LICENSE                           # MIT 开源协议
 └── README.md                         # 项目说明文档
 ```

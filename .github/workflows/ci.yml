@@ -29,18 +29,24 @@ jobs:
       - name: Validate shell scripts syntax
         run: bash -n install.sh uninstall.sh
 
-      - name: Validate agents/pure/agent.json
+      - name: Validate agents/*/agent.json
         run: |
           python3 -c '
           import json
           from pathlib import Path
 
-          p = Path("agents/pure/agent.json")
-          data = json.loads(p.read_text(encoding="utf-8"))
-          assert isinstance(data, dict), "agent.json root must be an object"
-          surface = data["config"]["builtinAgent"]["defaultAgent"]["surface"]
-          assert surface == "AGENT_SURFACE_HUB", f"unexpected surface: {surface!r}"
-          policy = data["config"]["commandExecutionPolicy"]
-          assert policy == "eager", f"unexpected commandExecutionPolicy: {policy!r}"
-          print("agent.json validated OK")
+          agent_jsons = sorted(Path("agents").glob("*/agent.json"))
+          assert agent_jsons, "no agents/*/agent.json files found"
+          for p in agent_jsons:
+              data = json.loads(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{p}: root must be an object"
+              name = data.get("name")
+              assert name == p.parent.name, f"{p}: name mismatch ({name!r} != {p.parent.name!r})"
+              surface = data["config"]["builtinAgent"]["defaultAgent"]["surface"]
+              assert surface == "AGENT_SURFACE_HUB", f"{p}: unexpected surface: {surface!r}"
+              policy = data["config"]["commandExecutionPolicy"]
+              assert policy == "eager", f"{p}: unexpected commandExecutionPolicy: {policy!r}"
+              md_path = p.parent / "agent.md"
+              assert md_path.is_file(), f"{p}: missing matching {md_path}"
+              print(f"{p} validated OK")
           '

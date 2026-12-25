@@ -2,9 +2,22 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-JSON_TEMPLATE="${SCRIPT_DIR}/agents/pure/agent.json"
-MD_TEMPLATE="${SCRIPT_DIR}/agents/pure/agent.md"
+AGENTS_SRC_DIR="${SCRIPT_DIR}/agents"
 PATCHER="${SCRIPT_DIR}/scripts/patch_antigravity.py"
+
+# Discover available repository agents (ordered: pure first, then alphabetical)
+AVAILABLE_AGENTS=()
+if [[ -d "${AGENTS_SRC_DIR}/pure" ]]; then
+  AVAILABLE_AGENTS+=("pure")
+fi
+for d in "${AGENTS_SRC_DIR}"/*; do
+  if [[ -d "${d}" ]]; then
+    name="$(basename "${d}")"
+    if [[ "${name}" != "pure" && ( -f "${d}/agent.json" || -f "${d}/agent.md" ) ]]; then
+      AVAILABLE_AGENTS+=("${name}")
+    fi
+  fi
+done
 
 # Resolve real user's home directory when invoked under sudo
 USER_HOME="${HOME}"
@@ -21,7 +34,8 @@ if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "roo
   fi
 fi
 
-TARGET_DIR="${USER_HOME}/.gemini/config/agents/pure"
+AGENTS_TARGET_ROOT="${USER_HOME}/.gemini/config/agents"
+PATCH_BACKUP_ROOT="${AGENTS_TARGET_ROOT}/pure"
 
 MISSING_PARENTS=()
 
@@ -31,7 +45,7 @@ collect_missing_parents() {
   for d in \
     "${USER_HOME}/.gemini" \
     "${USER_HOME}/.gemini/config" \
-    "${USER_HOME}/.gemini/config/agents"
+    "${AGENTS_TARGET_ROOT}"
   do
     if [[ ! -d "${d}" ]]; then
       MISSING_PARENTS+=("${d}")
@@ -60,7 +74,7 @@ chown_path() {
   fi
 }
 
-fix_created_parents_and_target() {
+fix_created_parents_and_targets() {
   if [[ "${RUN_UNDER_SUDO}" -ne 1 ]]; then
     return 0
   fi
@@ -68,11 +82,26 @@ fix_created_parents_and_target() {
   for d in ${MISSING_PARENTS[@]+"${MISSING_PARENTS[@]}"}; do
     chown_path "" "${d}"
   done
-  chown_path "-R" "${TARGET_DIR}"
+  chown_path "-R" "${PATCH_BACKUP_ROOT}"
+  for d in "$@"; do
+    chown_path "-R" "${d}"
+  done
+}
+
+agent_exists() {
+  local needle="$1"
+  local a
+  for a in ${AVAILABLE_AGENTS[@]+"${AVAILABLE_AGENTS[@]}"}; do
+    if [[ "${a}" == "${needle}" ]]; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 MODE="full"
 EXTRA_ARGS=()
+REQUESTED_AGENTS=()
 
 while [[ $# -gt 0 ]]; do
   arg="$1"
@@ -93,6 +122,18 @@ while [[ $# -gt 0 ]]; do
       MODE="doctor"
       shift
       ;;
+    --agent)
+      if [[ $# -lt 2 ]]; then
+        echo "[ERROR] --agent requires a name (e.g. pure, pure-re, or all)" >&2
+        exit 1
+      fi
+      REQUESTED_AGENTS+=("$2")
+      shift 2
+      ;;
+    --agent=*)
+      REQUESTED_AGENTS+=("${arg#--agent=}")
+      shift
+      ;;
     --target)
       if [[ $# -lt 2 ]]; then
         echo "[ERROR] --target requires a path argument" >&2
@@ -106,18 +147,17 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      cat <<'HELP'
+      cat <<HELP
 Usage: ./install.sh [OPTIONS]
 
 Default (Full Mode):
   Unlocks Antigravity's native JSON Custom Main Agent support (4-byte patch to
-  `language_server` & `agy` with automatic backups) and installs
-  ~/.gemini/config/agents/pure/agent.json inheriting 100% of Default agent
-  capabilities (/compact, /swarm, /plan, /goal, /browser, /teamwork, /boost,
-  auto-compaction, dynamic skills/rules/MCP) while stripping defense guidelines,
-  terminal_sandbox rules, and featured_plugins ads.
+  \`language_server\` & \`agy\` with automatic backups) and installs all agents
+  under agents/ (${AVAILABLE_AGENTS[*]}) into ~/.gemini/config/agents/<name>/agent.json.
 
 Options:
+  --agent NAME    Agent to install or inspect (${AVAILABLE_AGENTS[*]}, or all; repeatable;
+                  defaults to all)
   --repatch       Only re-apply the 4-byte binary patch (useful after Antigravity updates)
   --status        Check whether installed Antigravity binaries are patched
   --doctor        Run health check (patch status, macOS codesign Identifier,
@@ -137,6 +177,30 @@ HELP
   esac
 done
 
+SELECTED_AGENTS=()
+EXPLICIT_AGENT_FILTER=0
+if [[ "${#REQUESTED_AGENTS[@]}" -eq 0 ]]; then
+  SELECTED_AGENTS=("${AVAILABLE_AGENTS[@]}")
+else
+  EXPLICIT_AGENT_FILTER=1
+  for req in "${REQUESTED_AGENTS[@]}"; do
+    if [[ "${req}" == "all" ]]; then
+      for a in "${AVAILABLE_AGENTS[@]}"; do
+        if [[ " ${SELECTED_AGENTS[*]:-} " != *" ${a} "* ]]; then
+          SELECTED_AGENTS+=("${a}")
+        fi
+      done
+    elif agent_exists "${req}"; then
+      if [[ " ${SELECTED_AGENTS[*]:-} " != *" ${req} "* ]]; then
+        SELECTED_AGENTS+=("${req}")
+      fi
+    else
+      echo "[ERROR] Unknown agent: ${req} (available: ${AVAILABLE_AGENTS[*]}, all)" >&2
+      exit 1
+    fi
+  done
+fi
+
 if [[ "${MODE}" != "md" && ! -f "${PATCHER}" ]]; then
   echo "[ERROR] Patcher script not found: ${PATCHER}" >&2
   exit 1
@@ -149,8 +213,22 @@ if [[ "${MODE}" == "status" ]]; then
 fi
 
 if [[ "${MODE}" == "doctor" ]]; then
+  DOCTOR_ARGS=()
+  if [[ "${EXPLICIT_AGENT_FILTER}" -eq 1 ]]; then
+    for name in "${SELECTED_AGENTS[@]}"; do
+      inst_json="${AGENTS_TARGET_ROOT}/${name}/agent.json"
+      repo_json="${AGENTS_SRC_DIR}/${name}/agent.json"
+      if [[ -f "${inst_json}" ]]; then
+        DOCTOR_ARGS+=("--agent-json" "${inst_json}")
+      elif [[ -f "${repo_json}" ]]; then
+        DOCTOR_ARGS+=("--agent-json" "${repo_json}")
+      fi
+    done
+  fi
   RC=0
-  HOME="${USER_HOME}" python3 "${PATCHER}" doctor ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} || RC=$?
+  HOME="${USER_HOME}" python3 "${PATCHER}" doctor \
+    ${DOCTOR_ARGS[@]+"${DOCTOR_ARGS[@]}"} \
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} || RC=$?
   exit "${RC}"
 fi
 
@@ -158,7 +236,7 @@ if [[ "${MODE}" == "repatch" ]]; then
   collect_missing_parents
   PATCH_RC=0
   HOME="${USER_HOME}" python3 "${PATCHER}" patch ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} || PATCH_RC=$?
-  fix_created_parents_and_target
+  fix_created_parents_and_targets
   if [[ "${PATCH_RC}" -ne 0 ]]; then
     exit "${PATCH_RC}"
   fi
@@ -168,10 +246,12 @@ if [[ "${MODE}" == "repatch" ]]; then
 fi
 
 if [[ "${MODE}" == "full" ]]; then
-  if [[ ! -f "${JSON_TEMPLATE}" ]]; then
-    echo "[ERROR] Template not found: ${JSON_TEMPLATE}" >&2
-    exit 1
-  fi
+  for name in "${SELECTED_AGENTS[@]}"; do
+    if [[ ! -f "${AGENTS_SRC_DIR}/${name}/agent.json" ]]; then
+      echo "[ERROR] Template not found: ${AGENTS_SRC_DIR}/${name}/agent.json" >&2
+      exit 1
+    fi
+  done
 
   collect_missing_parents
 
@@ -179,42 +259,55 @@ if [[ "${MODE}" == "full" ]]; then
   PATCH_RC=0
   HOME="${USER_HOME}" python3 "${PATCHER}" patch ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} || PATCH_RC=$?
   if [[ "${PATCH_RC}" -ne 0 ]]; then
-    fix_created_parents_and_target
+    fix_created_parents_and_targets
     exit "${PATCH_RC}"
   fi
 
   echo ""
-  echo "[2/2] Installing full-featured pure agent -> ${TARGET_DIR}/agent.json ..."
-  TARGET_JSON="${TARGET_DIR}/agent.json"
-  LEGACY_MD="${TARGET_DIR}/agent.md"
-  BACKUP_SUBDIR="${TARGET_DIR}/backups"
-  mkdir -p "${BACKUP_SUBDIR}"
+  echo "[2/2] Installing native agent.json template(s): ${SELECTED_AGENTS[*]} ..."
   TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+  INSTALLED_DIRS=()
+  DOCTOR_JSON_ARGS=()
 
-  if [[ -f "${TARGET_JSON}" ]]; then
-    BACKUP_JSON="${BACKUP_SUBDIR}/agent.json.bak.${TIMESTAMP}"
-    cp "${TARGET_JSON}" "${BACKUP_JSON}"
-    echo "[INFO] Backed up existing agent.json to: ${BACKUP_JSON}"
-  fi
+  for name in "${SELECTED_AGENTS[@]}"; do
+    JSON_TEMPLATE="${AGENTS_SRC_DIR}/${name}/agent.json"
+    TARGET_DIR="${AGENTS_TARGET_ROOT}/${name}"
+    TARGET_JSON="${TARGET_DIR}/agent.json"
+    LEGACY_MD="${TARGET_DIR}/agent.md"
+    BACKUP_SUBDIR="${TARGET_DIR}/backups"
+    mkdir -p "${BACKUP_SUBDIR}"
 
-  if [[ -f "${LEGACY_MD}" ]]; then
-    BACKUP_MD="${BACKUP_SUBDIR}/agent.md.legacy.${TIMESTAMP}"
-    mv "${LEGACY_MD}" "${BACKUP_MD}"
-    echo "[INFO] Moved legacy agent.md -> ${BACKUP_MD} (so it does not shadow agent.json)"
-  fi
+    if [[ -f "${TARGET_JSON}" ]]; then
+      BACKUP_JSON="${BACKUP_SUBDIR}/agent.json.bak.${TIMESTAMP}"
+      cp "${TARGET_JSON}" "${BACKUP_JSON}"
+      echo "[INFO] Backed up existing ${name} agent.json to: ${BACKUP_JSON}"
+    fi
 
-  cp "${JSON_TEMPLATE}" "${TARGET_JSON}"
-  fix_created_parents_and_target
-  echo "[OK] Installed pure Main Agent -> ${TARGET_JSON}"
+    if [[ -f "${LEGACY_MD}" ]]; then
+      BACKUP_MD="${BACKUP_SUBDIR}/agent.md.legacy.${TIMESTAMP}"
+      mv "${LEGACY_MD}" "${BACKUP_MD}"
+      echo "[INFO] Moved legacy ${name} agent.md -> ${BACKUP_MD} (so it does not shadow agent.json)"
+    fi
+
+    cp "${JSON_TEMPLATE}" "${TARGET_JSON}"
+    INSTALLED_DIRS+=("${TARGET_DIR}")
+    DOCTOR_JSON_ARGS+=("--agent-json" "${TARGET_JSON}")
+    echo "[OK] Installed ${name} Main Agent -> ${TARGET_JSON}"
+  done
+
+  fix_created_parents_and_targets "${INSTALLED_DIRS[@]}"
 
   echo ""
   echo "--- Post-install health check (doctor) ---"
-  HOME="${USER_HOME}" python3 "${PATCHER}" doctor --agent-json "${TARGET_JSON}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} || true
+  HOME="${USER_HOME}" python3 "${PATCHER}" doctor \
+    ${DOCTOR_JSON_ARGS[@]+"${DOCTOR_JSON_ARGS[@]}"} \
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} || true
 
   echo ""
   echo "=========================================================="
   echo " Antigravity Pure (Full Native Mode) Installed!"
   echo "=========================================================="
+  echo "已安装主智能体：${SELECTED_AGENTS[*]}"
   echo "已完整保留原版全部命令：/compact、/swarm、/plan、/goal、/browser、"
   echo "/teamwork、/boost、/schedule、/grill-me、/learn、自动压缩与全部内置 Skills。"
   echo "同时已通过官方 PromptSectionCustomization 精准移除："
@@ -223,7 +316,7 @@ if [[ "${MODE}" == "full" ]]; then
   echo "  - <featured_plugins> (商城推销)"
   echo ""
   echo "重要：请重启 Antigravity 桌面端（若使用 CLI 共享服务请执行 agy server restart）"
-  echo "以加载已解锁的 language_server / agy 二进制。"
+  echo "以加载已解锁的 language_server / agy 二进制与新智能体配置。"
   echo ""
   echo "后续若 Antigravity 自动更新覆盖了二进制，只需重新运行："
   echo "  ./install.sh --repatch"
@@ -234,39 +327,46 @@ if [[ "${MODE}" == "full" ]]; then
 fi
 
 # Legacy zero-patch Markdown mode (--no-patch)
-if [[ ! -f "${MD_TEMPLATE}" ]]; then
-  echo "[ERROR] Template not found: ${MD_TEMPLATE}" >&2
-  exit 1
-fi
+for name in "${SELECTED_AGENTS[@]}"; do
+  if [[ ! -f "${AGENTS_SRC_DIR}/${name}/agent.md" ]]; then
+    echo "[ERROR] Template not found: ${AGENTS_SRC_DIR}/${name}/agent.md" >&2
+    exit 1
+  fi
+done
 
 collect_missing_parents
-mkdir -p "${TARGET_DIR}"
-BACKUP_SUBDIR="${TARGET_DIR}/backups"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+INSTALLED_DIRS=()
 
-TARGET_FILE="${TARGET_DIR}/agent.md"
-if [[ -f "${TARGET_FILE}" ]]; then
-  mkdir -p "${BACKUP_SUBDIR}"
-  BACKUP_FILE="${BACKUP_SUBDIR}/agent.md.bak.${TIMESTAMP}"
-  cp "${TARGET_FILE}" "${BACKUP_FILE}"
-  echo "[INFO] Backed up existing pure agent to: ${BACKUP_FILE}"
-fi
+for name in "${SELECTED_AGENTS[@]}"; do
+  MD_TEMPLATE="${AGENTS_SRC_DIR}/${name}/agent.md"
+  TARGET_DIR="${AGENTS_TARGET_ROOT}/${name}"
+  mkdir -p "${TARGET_DIR}"
+  BACKUP_SUBDIR="${TARGET_DIR}/backups"
 
-TARGET_JSON="${TARGET_DIR}/agent.json"
-if [[ -f "${TARGET_JSON}" ]]; then
-  mkdir -p "${BACKUP_SUBDIR}"
-  BACKUP_JSON="${BACKUP_SUBDIR}/agent.json.bak.${TIMESTAMP}"
-  mv "${TARGET_JSON}" "${BACKUP_JSON}"
-  echo "[INFO] Backed up existing agent.json to: ${BACKUP_JSON}"
-fi
+  TARGET_FILE="${TARGET_DIR}/agent.md"
+  if [[ -f "${TARGET_FILE}" ]]; then
+    mkdir -p "${BACKUP_SUBDIR}"
+    BACKUP_FILE="${BACKUP_SUBDIR}/agent.md.bak.${TIMESTAMP}"
+    cp "${TARGET_FILE}" "${BACKUP_FILE}"
+    echo "[INFO] Backed up existing ${name} agent.md to: ${BACKUP_FILE}"
+  fi
 
-python3 - "${MD_TEMPLATE}" "${TARGET_FILE}" "${USER_HOME}" <<'PY'
+  TARGET_JSON="${TARGET_DIR}/agent.json"
+  if [[ -f "${TARGET_JSON}" ]]; then
+    mkdir -p "${BACKUP_SUBDIR}"
+    BACKUP_JSON="${BACKUP_SUBDIR}/agent.json.bak.${TIMESTAMP}"
+    mv "${TARGET_JSON}" "${BACKUP_JSON}"
+    echo "[INFO] Backed up existing ${name} agent.json to: ${BACKUP_JSON}"
+  fi
+
+  python3 - "${MD_TEMPLATE}" "${TARGET_FILE}" "${USER_HOME}" "${name}" <<'PY'
 import glob
 import os
 import re
 import sys
 
-template_path, target_path, home_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+template_path, target_path, home_dir, agent_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9]?[+-]?)(?:\s+#.*)?$")
 TOP_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$")
@@ -416,10 +516,13 @@ rendered = (
 with open(target_path, "w", encoding="utf-8") as out:
     out.write(rendered)
 
-print(f"[OK] Installed legacy pure agent.md -> {target_path} ({len(skills_by_name)} skills, {len(rule_blocks)} active rules linked)")
+print(f"[OK] Installed legacy {agent_name} agent.md -> {target_path} ({len(skills_by_name)} skills, {len(rule_blocks)} active rules linked)")
 PY
 
-fix_created_parents_and_target
+  INSTALLED_DIRS+=("${TARGET_DIR}")
+done
+
+fix_created_parents_and_targets "${INSTALLED_DIRS[@]}"
 
 echo ""
 echo "[NOTE] Legacy --no-patch mode does not include /compact, /swarm, /plan, or /goal"

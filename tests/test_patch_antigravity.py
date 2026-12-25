@@ -1057,6 +1057,52 @@ class TestDoctorChecks(unittest.TestCase):
         finally:
             pa.BACKUP_DIR = orig_backup_dir
 
+    def test_repo_agents_validate_and_pass_doctor_together(self) -> None:
+        bin_path = self.root / "language_server_multi"
+        bin_path.write_bytes(build_arm64_fixture(fmt="elf", pre_insns=[pa.ARM64_MOV_X0_1]))
+
+        repo_agents = sorted((REPO_ROOT / "agents").glob("*/agent.json"))
+        names = [p.parent.name for p in repo_agents]
+        self.assertIn("pure", names)
+        self.assertIn("pure-re", names)
+
+        for p in repo_agents:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(cfg.get("name"), p.parent.name)
+            self.assertTrue((p.parent / "agent.md").is_file())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = pa.doctor_check([bin_path], agent_jsons=repo_agents, config_path=self.config_json)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("agents/pure/agent.json", text)
+        self.assertIn("agents/pure-re/agent.json", text)
+        self.assertIn("Prompt sections verified", text)
+
+    def test_doctor_auto_discovers_multiple_installed_agents(self) -> None:
+        bin_path = self.root / "language_server_autodiscover"
+        bin_path.write_bytes(build_arm64_fixture(fmt="elf", pre_insns=[pa.ARM64_MOV_X0_1]))
+
+        fake_root = self.root / "installed_agents"
+        for name in ("pure", "pure-re"):
+            dst = fake_root / name / "agent.json"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text((REPO_ROOT / "agents" / name / "agent.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+        orig_agent_dir = pa.AGENT_DIR
+        pa.AGENT_DIR = fake_root / "pure"
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = pa.doctor_check([bin_path], config_path=self.config_json)
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("pure/agent.json", text)
+            self.assertIn("pure-re/agent.json", text)
+        finally:
+            pa.AGENT_DIR = orig_agent_dir
+
 
 if __name__ == "__main__":
     unittest.main()
