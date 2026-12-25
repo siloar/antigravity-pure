@@ -9,8 +9,10 @@ Unlocks `newAgentsCustomization(true)` inside `customizations.init` in Antigravi
 Supports:
   - macOS Mach-O 64-bit (arm64 & x86_64) with identifier- & entitlement-preserving ad-hoc codesign
   - Linux ELF 64-bit (x86_64 & arm64) with Go 1.20+ `pcHeader.textStart` support
+  - Windows PE32+ 64-bit (x86_64 & arm64) with running-executable hot-swap & stale cleanup
 
-All replacements use atomic rename (`os.replace`) so running processes are never corrupted
+All replacements use atomic rename (`os.replace`, plus same-volume stale swap on Windows when
+the executable is locked by a running process) so running processes are never corrupted
 or killed mid-execution, and full originals are backed up under:
   ~/.gemini/config/agents/pure/backups/
 """
@@ -35,6 +37,7 @@ from typing import Any, Optional, Tuple
 AGENTS_ROOT = Path.home() / ".gemini" / "config" / "agents"
 AGENT_DIR = AGENTS_ROOT / "pure"
 BACKUP_DIR = AGENT_DIR / "backups"
+STALE_DIR = BACKUP_DIR / "stale"
 CONFIG_PATH = Path.home() / ".gemini" / "config" / "config.json"
 REPO_AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
 REPO_AGENT_JSON = REPO_AGENTS_DIR / "pure" / "agent.json"
@@ -67,6 +70,10 @@ X64_MOV_EAX_1 = b"\xb8\x01\x00\x00\x00" # mov eax, 1   (allowJSON = true)
 
 # Exact x86_64 NOP encodings safe to skip when scanning immediately before CALL
 X64_SAFE_NOPS = (
+    b"\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    b"\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    b"\x0f\x1f\x80\x00\x00\x00\x00",
+    b"\x66\x0f\x1f\x44\x00\x00",
     b"\x0f\x1f\x44\x00\x00",
     b"\x0f\x1f\x40\x00",
     b"\x0f\x1f\x00",
@@ -111,15 +118,86 @@ def atomic_write_bytes(dest: Path, content: bytes, mode: Optional[int] = None) -
         raise
 
 
-def atomic_copy_file(src: Path, dest: Path) -> None:
-    """Atomically copy src to dest via sibling temporary file and os.replace."""
+def is_native_binary(path: Path) -> bool:
+    """Return True if path begins with a Mach-O 64-bit, ELF, or PE/MZ magic header."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(4)
+        return head in (b"\xcf\xfa\xed\xfe", b"\x7fELF") or head[:2] == b"MZ"
+    except OSError:
+        return False
+
+
+def cleanup_stale_files(extra_dirs: Optional[list[Path]] = None) -> None:
+    """Best-effort cleanup of previously swapped-out running Windows binaries."""
+    if platform.system() != "Windows":
+        return
+    dirs = [STALE_DIR]
+    if extra_dirs:
+        dirs.extend(extra_dirs)
+    for d in dirs:
+        if not d.exists():
+            continue
+        patterns = ["*.old"] if d == STALE_DIR else [".*.pure.stale.*.old"]
+        for pat in patterns:
+            for item in d.glob(pat):
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
+    try:
+        if STALE_DIR.exists() and not any(STALE_DIR.iterdir()):
+            STALE_DIR.rmdir()
+    except OSError:
+        pass
+
+
+def atomic_replace_binary(tmp_path: Path, target: Path) -> bool:
+    """
+    Replace `target` with `tmp_path`.
+    Returns True if a Windows running-binary hot-swap was used (requires app restart to unload old image).
+    """
+    try:
+        os.replace(tmp_path, target)
+        return False
+    except OSError as exc:
+        if platform.system() != "Windows":
+            raise
+        winerr = getattr(exc, "winerror", None)
+        if winerr not in (5, 32):  # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION
+            raise
+
+    # Windows locks running .exe files against overwrite/delete, but allows same-volume rename.
+    ts = int(time.time())
+    pid = os.getpid()
+    same_drive = bool(target.drive and STALE_DIR.drive and target.drive.lower() == STALE_DIR.drive.lower())
+    if same_drive:
+        STALE_DIR.mkdir(parents=True, exist_ok=True)
+        stale_path = STALE_DIR / f"{target.name}.{pid}.{ts}.old"
+    else:
+        stale_path = target.parent / f".{target.name}.pure.stale.{pid}.{ts}.old"
+
+    os.rename(target, stale_path)
+    try:
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.rename(stale_path, target)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def atomic_copy_file(src: Path, dest: Path) -> bool:
+    """Atomically copy src to dest via sibling temporary file and os.replace (with Windows hot-swap)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
     tmp_path = Path(tmp_str)
     try:
         os.close(fd)
         shutil.copy2(src, tmp_path)
-        os.replace(tmp_path, dest)
+        return atomic_replace_binary(tmp_path, dest)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -140,15 +218,33 @@ def discover_binaries() -> list[Path]:
             Path("/usr/share/antigravity/resources/bin/language_server"),
             Path.home() / ".local/share/antigravity/resources/bin/language_server",
         ])
+    elif system == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", "")
+        if local_app:
+            candidates.extend([
+                Path(local_app) / "Programs" / "antigravity" / "resources" / "bin" / "language_server.exe",
+                Path(local_app) / "Programs" / "Antigravity" / "resources" / "bin" / "language_server.exe",
+                Path(local_app) / "Antigravity" / "resources" / "bin" / "language_server.exe",
+                Path(local_app) / "Programs" / "agy" / "agy.exe",
+            ])
+        if prog_files:
+            candidates.extend([
+                Path(prog_files) / "Antigravity" / "resources" / "bin" / "language_server.exe",
+            ])
+        candidates.append(Path.home() / ".local" / "bin" / "agy.exe")
 
     # CLI (`agy`)
-    agy_which = shutil.which("agy")
-    if agy_which:
-        candidates.append(Path(agy_which))
-    candidates.extend([
-        Path.home() / ".local/bin/agy",
-        Path("/usr/local/bin/agy"),
-    ])
+    for cmd_name in ("agy.exe", "agy") if system == "Windows" else ("agy",):
+        agy_which = shutil.which(cmd_name)
+        if agy_which:
+            candidates.append(Path(agy_which))
+
+    if system != "Windows":
+        candidates.extend([
+            Path.home() / ".local/bin/agy",
+            Path("/usr/local/bin/agy"),
+        ])
 
     seen: set[Path] = set()
     found: list[Path] = []
@@ -157,7 +253,7 @@ def discover_binaries() -> list[Path]:
             if not p.exists():
                 continue
             rp = p.resolve()
-            if rp.is_file() and rp not in seen:
+            if rp.is_file() and rp not in seen and (system != "Windows" or is_native_binary(rp)):
                 seen.add(rp)
                 found.append(rp)
         except OSError:
@@ -259,7 +355,93 @@ def parse_binary_sections(data: bytes) -> Tuple[str, str, dict[str, Tuple[int, i
             sections[name] = (sh_addr, sh_size, sh_offset)
         return "elf", arch, sections
 
-    raise RuntimeError("Unsupported binary format (expected 64-bit Mach-O or ELF)")
+    # Windows PE32+ (64-bit)
+    if data[:2] == b"MZ" and len(data) > 0x40:
+        pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe_off + 24 <= len(data) and data[pe_off:pe_off + 4] == b"PE\x00\x00":
+            machine, num_sections, _, sym_off, num_syms, opt_hdr_size, _ = struct.unpack_from(
+                "<HHIIIHH", data, pe_off + 4
+            )
+            if machine == 0x8664:
+                arch = "x86_64"
+            elif machine == 0xAA64:
+                arch = "arm64"
+            else:
+                raise RuntimeError(f"Unsupported PE machine: {hex(machine)}")
+
+            opt_off = pe_off + 24
+            if opt_off + 32 > len(data) or opt_off + opt_hdr_size > len(data):
+                raise RuntimeError("Truncated PE optional header")
+            opt_magic = struct.unpack_from("<H", data, opt_off)[0]
+            if opt_magic != 0x20B:
+                raise RuntimeError(f"Unsupported PE optional header magic: {hex(opt_magic)} (expected PE32+ / 0x20b)")
+            image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+
+            sect_off = opt_off + opt_hdr_size
+            if sect_off + num_sections * 40 > len(data):
+                raise RuntimeError("PE section header table exceeds file size")
+
+            strtab_off = sym_off + num_syms * 18 if sym_off and num_syms else 0
+            sections = {}
+            for i in range(num_sections):
+                s = sect_off + i * 40
+                raw_name, _vsize, rva, raw_size, raw_ptr = struct.unpack_from("<8sIIII", data, s)
+                name = raw_name.rstrip(b"\x00").decode("ascii", errors="ignore")
+                if name.startswith("/") and strtab_off and strtab_off < len(data):
+                    try:
+                        so = int(name[1:])
+                        if strtab_off + so < len(data):
+                            end = data.find(b"\x00", strtab_off + so)
+                            if end == -1:
+                                end = len(data)
+                            name = data[strtab_off + so:end].decode("ascii", errors="ignore")
+                    except ValueError:
+                        pass
+                sections[name] = (image_base + rva, raw_size, raw_ptr)
+            return "pe", arch, sections
+
+    raise RuntimeError("Unsupported binary format (expected 64-bit Mach-O, ELF, or PE32+)")
+
+
+def locate_gopclntab(
+    data: bytes,
+    arch: str,
+    sections: dict[str, Tuple[int, int, int]],
+) -> bytes:
+    """Return a slice starting at the Go 1.20+ gopclntab header (dedicated section or embedded in .rdata)."""
+    pcln_keys = [k for k in sections if "gopcln" in k]
+    if pcln_keys:
+        _, pc_size, pc_foff = sections[pcln_keys[0]]
+        if pc_size < 72 or pc_foff + pc_size > len(data):
+            raise RuntimeError("gopclntab section is truncated or out of bounds")
+        return data[pc_foff:pc_foff + pc_size]
+
+    # On Windows PE binaries, Go embeds gopclntab inside `.rdata` (no dedicated section).
+    search_regions: list[Tuple[int, int]] = []
+    for key in (".rdata", ".rodata", ".data"):
+        if key in sections:
+            _, sz, foff = sections[key]
+            if sz >= 72 and foff + sz <= len(data):
+                search_regions.append((foff, foff + sz))
+
+    min_lc = 4 if arch == "arm64" else 1
+    header_sig = struct.pack("<I", 0xFFFFFFF1) + bytes((0, 0, min_lc, 8))
+
+    for reg_start, reg_end in search_regions:
+        pos = reg_start
+        while True:
+            idx = data.find(header_sig, pos, reg_end)
+            if idx == -1:
+                break
+            if idx + 72 <= reg_end:
+                nfunc, _, _, funcname_off, _, _, _, pcln_off = struct.unpack_from("<QQQQQQQQ", data, idx + 8)
+                rem = reg_end - idx
+                if 0 < nfunc < 5_000_000 and 0 < funcname_off < rem and 0 < pcln_off < rem:
+                    if pcln_off + nfunc * 8 <= rem:
+                        return data[idx:reg_end]
+            pos = idx + 1
+
+    raise RuntimeError("Could not find gopclntab section")
 
 
 def _arm64_is_branch(insn: int) -> bool:
@@ -408,13 +590,7 @@ def _find_patch_site_parsed(
     if text_size == 0 or text_foff + text_size > len(data):
         raise RuntimeError("Text section bounds exceed binary size")
 
-    pcln_keys = [k for k in sections if "gopcln" in k]
-    if not pcln_keys:
-        raise RuntimeError("Could not find gopclntab section")
-    _, pc_size, pc_foff = sections[pcln_keys[0]]
-    if pc_size < 72 or pc_foff + pc_size > len(data):
-        raise RuntimeError("gopclntab section is truncated or out of bounds")
-    pc = data[pc_foff:pc_foff + pc_size]
+    pc = locate_gopclntab(data, arch, sections)
 
     magic = struct.unpack_from("<I", pc, 0)[0]
     if magic != 0xFFFFFFF1:
@@ -707,6 +883,7 @@ def _load_meta_safe(meta_path: Path) -> Optional[dict[str, Any]]:
 
 
 def patch_binary(target: Path) -> str:
+    cleanup_stale_files([target.parent])
     data = target.read_bytes()
     info = find_patch_site(data)
     key = backup_key_for(target)
@@ -772,6 +949,7 @@ def patch_binary(target: Path) -> str:
     # Step 1: Build and codesign patched temp file BEFORE modifying any backup or target
     fd, tmp_str = tempfile.mkstemp(prefix=f".{target.name}.pure.", dir=str(target.parent))
     tmp_path = Path(tmp_str)
+    hot_swapped = False
     try:
         os.close(fd)
         st = target.stat()
@@ -780,7 +958,8 @@ def patch_binary(target: Path) -> str:
         new_bytes = info["patched_bytes"]
         patched[off:off + len(new_bytes)] = new_bytes
         tmp_path.write_bytes(patched)
-        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        if platform.system() != "Windows":
+            os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
 
         if is_macos_macho:
             orig_identifier = codesign_macho(
@@ -798,7 +977,7 @@ def patch_binary(target: Path) -> str:
             atomic_copy_file(target, backup_bin)
 
         # Step 3: Atomically swap patched binary into place
-        os.replace(tmp_path, target)
+        hot_swapped = atomic_replace_binary(tmp_path, target)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -824,12 +1003,15 @@ def patch_binary(target: Path) -> str:
         f"[OK] Patched {target} ({info['arch']} @0x{info['offset']:x}: "
         f"{info['current_bytes'].hex()} -> {new_bytes.hex()}{id_msg})"
     )
+    if hot_swapped:
+        print("     Used Windows running-binary hot-swap (current session stays alive; restart Antigravity to activate).")
     print(f"     Original backup saved -> {backup_bin}")
     return "patched"
 
 
 def unpatch_all(targets: Optional[list[Path]] = None) -> int:
     """Restore backed-up binaries. Returns 0 iff all matched targets cleanly restored/original, else 1."""
+    cleanup_stale_files([t.parent for t in targets] if targets else None)
     wanted: Optional[set[Path]] = {t.resolve() for t in targets} if targets else None
     failures = 0
 
@@ -932,8 +1114,10 @@ def unpatch_all(targets: Optional[list[Path]] = None) -> int:
             continue
 
         try:
-            atomic_copy_file(backup_bin, target)
+            hot_swapped = atomic_copy_file(backup_bin, target)
             print(f"[OK] Restored original binary -> {target}")
+            if hot_swapped:
+                print("     Used Windows running-binary hot-swap (restart Antigravity to load restored binary).")
         except Exception as e:
             print(f"[ERROR] Failed to restore {target}: {e}", file=sys.stderr)
             failures += 1
@@ -963,6 +1147,7 @@ def unpatch_all(targets: Optional[list[Path]] = None) -> int:
 
 def status_binaries(targets: list[Path]) -> int:
     """Check patch status & macOS codesign Identifier validity. 0=healthy, 2=unpatched/corrupt, 1=error."""
+    cleanup_stale_files([t.parent for t in targets])
     if not targets:
         print("[WARN] No Antigravity binaries found.")
         return 1
@@ -1057,6 +1242,7 @@ def check_prompt_section_in_binary(
         sections.get("__TEXT.__rodata")
         or sections.get("__rodata")
         or sections.get(".rodata")
+        or sections.get(".rdata")
     )
     if ro_entry is not None and ro_entry[1] > 0 and ro_entry[2] + ro_entry[1] <= len(data):
         ro_slice = data[ro_entry[2]:ro_entry[2] + ro_entry[1]]
@@ -1069,6 +1255,8 @@ def check_prompt_section_in_binary(
         _, pc_sz, pc_foff = sections[pcln_keys[0]]
         if pc_sz > 0 and pc_foff + pc_sz <= len(data):
             pc_slice = data[pc_foff:pc_foff + pc_sz]
+    elif ".rdata" in sections:
+        pc_slice = ro_slice
 
     tmpl_needle = f"system_prompts/{section_name}.tmpl".encode("utf-8")
     if tmpl_needle in ro_slice:
@@ -1439,7 +1627,8 @@ def main() -> int:
         try:
             patch_binary(t)
         except PermissionError:
-            print(f"[ERROR] Permission denied patching {t} (try with sudo or fix ownership).", file=sys.stderr)
+            hint = "try running as Administrator" if platform.system() == "Windows" else "try with sudo or fix ownership"
+            print(f"[ERROR] Permission denied patching {t} ({hint}).", file=sys.stderr)
             errors += 1
         except Exception as e:
             print(f"[ERROR] Failed to patch {t}: {e}", file=sys.stderr)

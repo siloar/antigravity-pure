@@ -1099,7 +1099,7 @@ class TestDoctorChecks(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = pa.doctor_check([bin_path], agent_jsons=repo_agents, config_path=self.config_json)
         self.assertEqual(rc, 0)
-        text = out.getvalue()
+        text = out.getvalue().replace("\\", "/")
         self.assertIn("agents/pure/agent.json", text)
         self.assertIn("agents/pure-re/agent.json", text)
         self.assertIn("mode=agentConfig", text)
@@ -1142,11 +1142,73 @@ class TestDoctorChecks(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 rc = pa.doctor_check([bin_path], config_path=self.config_json)
             self.assertEqual(rc, 0)
-            text = out.getvalue()
+            text = out.getvalue().replace("\\", "/")
             self.assertIn("pure/agent.json", text)
             self.assertIn("pure-re/agent.json", text)
         finally:
             pa.AGENT_DIR = orig_agent_dir
+
+    def test_pe32plus_x64_embedded_gopclntab_patch_and_doctor(self) -> None:
+        image_base = 0x140000000
+        text_rva = 0x1000
+        text_va = image_base + text_rva
+        init_off = 0x20
+        target_off = 0x80
+        call_off = init_off + 2
+        text = bytearray(0x200)
+        text[init_off:init_off + 2] = pa.X64_XOR_EAX_EAX_31
+        text[call_off:call_off + 5] = encode_x64_call(text_va + call_off, text_va + target_off)
+
+        pc = bytearray(build_gopclntab([(init_off, FUNC_INIT), (target_off, FUNC_TARGET)], text_start=text_va))
+        pc[6] = 1  # x86_64 minLC = 1
+        rdata = DEFAULT_RODATA + b"\x00" * 16 + bytes(pc)
+
+        pe_off = 0x80
+        opt_hdr_size = 0xF0
+        text_foff = 0x400
+        rdata_foff = text_foff + len(text)
+        rdata_rva = 0x2000
+
+        buf = bytearray(rdata_foff + len(rdata))
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0x8664, 2, 0, 0, 0, opt_hdr_size, 0)
+        opt_off = pe_off + 24
+        struct.pack_into("<H", buf, opt_off, 0x20B)
+        struct.pack_into("<Q", buf, opt_off + 24, image_base)
+        sect_off = opt_off + opt_hdr_size
+        struct.pack_into("<8sIIII", buf, sect_off, b".text\x00\x00\x00", len(text), text_rva, len(text), text_foff)
+        struct.pack_into("<8sIIII", buf, sect_off + 40, b".rdata\x00\x00", len(rdata), rdata_rva, len(rdata), rdata_foff)
+        buf[text_foff:text_foff + len(text)] = text
+        buf[rdata_foff:rdata_foff + len(rdata)] = rdata
+
+        bin_path = self.root / "language_server.exe"
+        bin_path.write_bytes(buf)
+
+        info = pa.find_patch_site(bytes(buf))
+        self.assertEqual(info["fmt"], "pe")
+        self.assertEqual(info["arch"], "x86_64")
+        self.assertEqual(info["state"], "unpatched")
+        self.assertEqual(info["offset"], text_foff + init_off)
+
+        orig_backup_dir = pa.BACKUP_DIR
+        pa.BACKUP_DIR = self.root / "backups"
+        try:
+            self.assertEqual(pa.patch_binary(bin_path), "patched")
+            self.assertEqual(pa.find_patch_site(bin_path.read_bytes())["state"], "patched")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = pa.doctor_check(
+                    [bin_path],
+                    agent_jsons=[REPO_ROOT / "agents" / "pure" / "agent.json", REPO_ROOT / "agents" / "pure-re" / "agent.json"],
+                    config_path=self.config_json,
+                )
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertEqual(pa.unpatch_all([bin_path]), 0)
+            self.assertEqual(bin_path.read_bytes(), bytes(buf))
+        finally:
+            pa.BACKUP_DIR = orig_backup_dir
 
 
 if __name__ == "__main__":
