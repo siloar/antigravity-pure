@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run patcher unit test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate shell scripts syntax
+        run: bash -n install.sh uninstall.sh
+
+      - name: Validate agents/pure/agent.json
+        run: |
+          python3 -c '
+          import json
+          from pathlib import Path
+
+          p = Path("agents/pure/agent.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          assert isinstance(data, dict), "agent.json root must be an object"
+          surface = data["config"]["builtinAgent"]["defaultAgent"]["surface"]
+          assert surface == "AGENT_SURFACE_HUB", f"unexpected surface: {surface!r}"
+          policy = data["config"]["commandExecutionPolicy"]
+          assert policy == "eager", f"unexpected commandExecutionPolicy: {policy!r}"
+          print("agent.json validated OK")
+          '
