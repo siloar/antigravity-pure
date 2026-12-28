@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import struct
 import subprocess
 import sys
@@ -1209,6 +1210,246 @@ class TestDoctorChecks(unittest.TestCase):
             self.assertEqual(bin_path.read_bytes(), bytes(buf))
         finally:
             pa.BACKUP_DIR = orig_backup_dir
+
+    def test_pe32plus_arm64_and_malformed_pe_guards(self) -> None:
+        image_base = 0x140000000
+        text_rva = 0x1000
+        text_va = image_base + text_rva
+        init_off = 0x20
+        target_off = 0x80
+        call_off = init_off + 4
+        text = bytearray(0x200)
+        struct.pack_into("<I", text, init_off, pa.ARM64_MOV_X0_XZR)
+        text[call_off:call_off + 4] = encode_arm64_bl(text_va + call_off, text_va + target_off)
+
+        pc = build_gopclntab([(init_off, FUNC_INIT), (target_off, FUNC_TARGET)], text_start=text_va)
+        rdata = DEFAULT_RODATA + b"\x00" * 16 + pc
+
+        pe_off = 0x80
+        opt_hdr_size = 0xF0
+        text_foff = 0x400
+        rdata_foff = text_foff + len(text)
+        buf = bytearray(rdata_foff + len(rdata))
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0xAA64, 2, 0, 0, 0, opt_hdr_size, 0)
+        opt_off = pe_off + 24
+        struct.pack_into("<H", buf, opt_off, 0x20B)
+        struct.pack_into("<Q", buf, opt_off + 24, image_base)
+        sect_off = opt_off + opt_hdr_size
+        struct.pack_into("<8sIIII", buf, sect_off, b".text\x00\x00\x00", len(text), text_rva, len(text), text_foff)
+        struct.pack_into("<8sIIII", buf, sect_off + 40, b".rdata\x00\x00", len(rdata), 0x2000, len(rdata), rdata_foff)
+        buf[text_foff:text_foff + len(text)] = text
+        buf[rdata_foff:rdata_foff + len(rdata)] = rdata
+
+        info = pa.find_patch_site(bytes(buf))
+        self.assertEqual(info["fmt"], "pe")
+        self.assertEqual(info["arch"], "arm64")
+        self.assertEqual(info["state"], "unpatched")
+        self.assertEqual(info["patched_bytes"], struct.pack("<I", pa.ARM64_MOV_X0_1))
+
+        # Truncated optional header (opt_hdr_size < 32)
+        bad_opt = bytearray(buf)
+        struct.pack_into("<H", bad_opt, pe_off + 20, 16)
+        with self.assertRaisesRegex(RuntimeError, "Truncated PE optional header"):
+            pa.parse_binary_sections(bytes(bad_opt))
+
+        # PE32 (32-bit, magic 0x10B) rejected
+        pe32 = bytearray(buf)
+        struct.pack_into("<H", pe32, opt_off, 0x10B)
+        with self.assertRaisesRegex(RuntimeError, "Unsupported PE optional header magic"):
+            pa.parse_binary_sections(bytes(pe32))
+
+    def test_windows_atomic_replace_hotswap_fallback_and_retry(self) -> None:
+        orig_backup_dir = pa.BACKUP_DIR
+        pa.BACKUP_DIR = self.root / "backups"
+        target = self.root / "language_server.exe"
+        target.write_bytes(b"v1")
+
+        def make_win_lock_err() -> OSError:
+            err = OSError("locked")
+            err.winerror = 32  # type: ignore[attr-defined]
+            return err
+
+        try:
+            real_replace = os.replace
+            real_rename = os.rename
+
+            # 1) Running-binary hot-swap + Defender transient lock retry on post-swap replace
+            tmp1 = self.root / ".tmp1"
+            tmp1.write_bytes(b"v2")
+            replace_calls = {"n": 0}
+
+            def flaky_replace(src, dst):
+                replace_calls["n"] += 1
+                # Calls 1 & 2: initial replace + 1 retry fail (target locked); Call 3: Defender brief lock on tmp1
+                if replace_calls["n"] in (1, 2, 3):
+                    raise make_win_lock_err()
+                return real_replace(src, dst)
+
+            with mock.patch("patch_antigravity.platform.system", return_value="Windows"), \
+                 mock.patch("patch_antigravity.time.sleep", return_value=None), \
+                 mock.patch("patch_antigravity.os.replace", side_effect=flaky_replace):
+                self.assertTrue(pa.atomic_replace_binary(tmp1, target))
+
+            self.assertEqual(target.read_bytes(), b"v2")
+            stale_dir = pa.BACKUP_DIR / "stale"
+            stale_files = list(stale_dir.glob("*.old")) if stale_dir.exists() else list(self.root.glob(".*.pure.stale.*.old"))
+            self.assertEqual(len(stale_files), 1)
+            self.assertEqual(stale_files[0].read_bytes(), b"v1")
+
+            # 2) Cross-device / ACL rename failure into stale_dir falls back to target.parent sibling stale file
+            tmp2 = self.root / ".tmp2"
+            tmp2.write_bytes(b"v3")
+            replace_calls2 = {"n": 0}
+
+            def locked_then_ok(src, dst):
+                replace_calls2["n"] += 1
+                if replace_calls2["n"] <= 2:
+                    raise make_win_lock_err()
+                return real_replace(src, dst)
+
+            def fail_stale_dir_rename(src, dst):
+                if "stale" in Path(dst).parts:
+                    raise OSError("cross-device/ACL")
+                return real_rename(src, dst)
+
+            with mock.patch("patch_antigravity.platform.system", return_value="Windows"), \
+                 mock.patch("patch_antigravity.time.sleep", return_value=None), \
+                 mock.patch("patch_antigravity.os.replace", side_effect=locked_then_ok), \
+                 mock.patch("patch_antigravity.os.rename", side_effect=fail_stale_dir_rename):
+                self.assertTrue(pa.atomic_replace_binary(tmp2, target))
+
+            self.assertEqual(target.read_bytes(), b"v3")
+            sibling_stales = list(self.root.glob(".*.pure.stale.*.old"))
+            self.assertGreaterEqual(len(sibling_stales), 1)
+
+            # 3) cleanup_stale_files removes both stale_dir and sibling stale files
+            with mock.patch("patch_antigravity.platform.system", return_value="Windows"):
+                pa.cleanup_stale_files([self.root])
+            self.assertFalse(stale_dir.exists())
+            self.assertEqual(list(self.root.glob(".*.pure.stale.*.old")), [])
+        finally:
+            pa.BACKUP_DIR = orig_backup_dir
+
+    @unittest.skipUnless(platform.system() == "Windows", "Windows PowerShell installer E2E test")
+    def test_windows_powershell_install_and_uninstall_e2e(self) -> None:
+        import shutil
+        import subprocess
+
+        # Build synthetic PE32+ x86_64 binary
+        image_base = 0x140000000
+        text_rva = 0x1000
+        text_va = image_base + text_rva
+        init_off = 0x20
+        target_off = 0x80
+        call_off = init_off + 2
+        text = bytearray(0x200)
+        text[init_off:init_off + 2] = pa.X64_XOR_EAX_EAX_31
+        text[call_off:call_off + 5] = encode_x64_call(text_va + call_off, text_va + target_off)
+        pc = bytearray(build_gopclntab([(init_off, FUNC_INIT), (target_off, FUNC_TARGET)], text_start=text_va))
+        pc[6] = 1
+        rdata = DEFAULT_RODATA + b"\x00" * 16 + bytes(pc)
+        pe_off = 0x80
+        opt_hdr_size = 0xF0
+        text_foff = 0x400
+        rdata_foff = text_foff + len(text)
+        orig_pe = bytearray(rdata_foff + len(rdata))
+        orig_pe[0:2] = b"MZ"
+        struct.pack_into("<I", orig_pe, 0x3C, pe_off)
+        orig_pe[pe_off:pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<HHIIIHH", orig_pe, pe_off + 4, 0x8664, 2, 0, 0, 0, opt_hdr_size, 0)
+        opt_off = pe_off + 24
+        struct.pack_into("<H", orig_pe, opt_off, 0x20B)
+        struct.pack_into("<Q", orig_pe, opt_off + 24, image_base)
+        sect_off = opt_off + opt_hdr_size
+        struct.pack_into("<8sIIII", orig_pe, sect_off, b".text\x00\x00\x00", len(text), text_rva, len(text), text_foff)
+        struct.pack_into("<8sIIII", orig_pe, sect_off + 40, b".rdata\x00\x00", len(rdata), 0x2000, len(rdata), rdata_foff)
+        orig_pe[text_foff:text_foff + len(text)] = text
+        orig_pe[rdata_foff:rdata_foff + len(rdata)] = rdata
+
+        shells = [s for s in ("pwsh", "powershell.exe") if shutil.which(s)]
+        self.assertTrue(shells, "Expected pwsh or powershell.exe on Windows")
+
+        install_ps1 = str(REPO_ROOT / "install.ps1")
+        uninstall_ps1 = str(REPO_ROOT / "uninstall.ps1")
+
+        for sh in shells:
+            with self.subTest(shell=sh):
+                fake_home = self.root / f"home_{sh.replace('.', '_')}"
+                fake_home.mkdir(parents=True, exist_ok=True)
+                bin_path = fake_home / "language_server.exe"
+                bin_path.write_bytes(orig_pe)
+
+                env = os.environ.copy()
+                env["USERPROFILE"] = str(fake_home)
+                env["HOME"] = str(fake_home)
+
+                def run_ps(script: str, *args: str) -> subprocess.CompletedProcess:
+                    return subprocess.run(
+                        [sh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *args],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+
+                # 1) Initial -Status -> 2 (unpatched)
+                r = run_ps(install_ps1, "-Status", "-Target", str(bin_path))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("[UNPATCHED]", r.stdout)
+
+                # 2) Full install -> 0 (patches binary + installs pure & pure-re)
+                r = run_ps(install_ps1, "-Target", str(bin_path))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                agents_root = fake_home / ".gemini" / "config" / "agents"
+                self.assertTrue((agents_root / "pure" / "agent.json").is_file())
+                self.assertTrue((agents_root / "pure-re" / "agent.json").is_file())
+                self.assertEqual(pa.find_patch_site(bin_path.read_bytes())["state"], "patched")
+
+                # 3) -Doctor -> 0
+                r = run_ps(install_ps1, "-Doctor", "-Target", str(bin_path))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("Prompt sections verified", r.stdout)
+
+                # 4) -NoPatch -Agent pure -> renders agent.md and backs up agent.json
+                r = run_ps(install_ps1, "-NoPatch", "-Agent", "pure")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue((agents_root / "pure" / "agent.md").is_file())
+                self.assertFalse((agents_root / "pure" / "agent.json").exists())
+
+                # 5) Re-install full mode -> moves agent.md to backups/agent.md.legacy.*
+                r = run_ps(install_ps1, "-Target", str(bin_path))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue((agents_root / "pure" / "agent.json").is_file())
+                self.assertFalse((agents_root / "pure" / "agent.md").exists())
+
+                # 6) Partial uninstall (-Agent pure-re) keeps binary patched
+                r = run_ps(uninstall_ps1, "-Agent", "pure-re", "-Target", str(bin_path))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertFalse((agents_root / "pure-re" / "agent.json").exists())
+                self.assertEqual(pa.find_patch_site(bin_path.read_bytes())["state"], "patched")
+
+                # 7) Full uninstall restores original binary, cleans .orig/.meta.json, preserves user config backups
+                r = run_ps(uninstall_ps1, "-Target", str(bin_path))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(bin_path.read_bytes(), bytes(orig_pe))
+                pure_bak = agents_root / "pure" / "backups"
+                self.assertEqual(list(pure_bak.glob("*.orig")), [])
+                self.assertEqual(list(pure_bak.glob("*.meta.json")), [])
+                self.assertTrue(list(pure_bak.glob("agent.*")), "Expected user config backups to be preserved")
+
+                # 8) -PurgeBackups cleans remaining user config backups
+                r = run_ps(uninstall_ps1, "-PurgeBackups", "-Target", str(bin_path))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertFalse(pure_bak.exists())
+
+                # 9) Error exit code on missing --target does not crash PS 5.1 with NativeCommandError
+                r = run_ps(install_ps1, "-Doctor", "-Target", str(fake_home / "missing.exe"))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

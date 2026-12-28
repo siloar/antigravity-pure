@@ -37,7 +37,6 @@ from typing import Any, Optional, Tuple
 AGENTS_ROOT = Path.home() / ".gemini" / "config" / "agents"
 AGENT_DIR = AGENTS_ROOT / "pure"
 BACKUP_DIR = AGENT_DIR / "backups"
-STALE_DIR = BACKUP_DIR / "stale"
 CONFIG_PATH = Path.home() / ".gemini" / "config" / "config.json"
 REPO_AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
 REPO_AGENT_JSON = REPO_AGENTS_DIR / "pure" / "agent.json"
@@ -100,6 +99,23 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _stale_dir() -> Path:
+    return BACKUP_DIR / "stale"
+
+
+def _win_retry(fn, delays: Tuple[float, ...] = (0.05, 0.1, 0.2, 0.4)):
+    """Retry transient Windows AV/indexer file locks (WinError 5/32)."""
+    for i, delay in enumerate(delays):
+        try:
+            return fn()
+        except OSError as exc:
+            if platform.system() != "Windows" or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            if i == len(delays) - 1:
+                raise
+            time.sleep(delay)
+
+
 def atomic_write_bytes(dest: Path, content: bytes, mode: Optional[int] = None) -> None:
     """Atomically write bytes to dest via sibling temporary file and os.replace."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -112,7 +128,7 @@ def atomic_write_bytes(dest: Path, content: bytes, mode: Optional[int] = None) -
             os.fsync(f.fileno())
         if mode is not None:
             os.chmod(tmp_path, mode)
-        os.replace(tmp_path, dest)
+        _win_retry(lambda: os.replace(tmp_path, dest))
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -132,13 +148,14 @@ def cleanup_stale_files(extra_dirs: Optional[list[Path]] = None) -> None:
     """Best-effort cleanup of previously swapped-out running Windows binaries."""
     if platform.system() != "Windows":
         return
-    dirs = [STALE_DIR]
+    stale_dir = _stale_dir()
+    dirs = [stale_dir]
     if extra_dirs:
         dirs.extend(extra_dirs)
     for d in dirs:
         if not d.exists():
             continue
-        patterns = ["*.old"] if d == STALE_DIR else [".*.pure.stale.*.old"]
+        patterns = ["*.old"] if d == stale_dir else [".*.pure.stale.*.old"]
         for pat in patterns:
             for item in d.glob(pat):
                 try:
@@ -146,8 +163,8 @@ def cleanup_stale_files(extra_dirs: Optional[list[Path]] = None) -> None:
                 except OSError:
                     pass
     try:
-        if STALE_DIR.exists() and not any(STALE_DIR.iterdir()):
-            STALE_DIR.rmdir()
+        if stale_dir.exists() and not any(stale_dir.iterdir()):
+            stale_dir.rmdir()
     except OSError:
         pass
 
@@ -157,29 +174,41 @@ def atomic_replace_binary(tmp_path: Path, target: Path) -> bool:
     Replace `target` with `tmp_path`.
     Returns True if a Windows running-binary hot-swap was used (requires app restart to unload old image).
     """
-    try:
-        os.replace(tmp_path, target)
-        return False
-    except OSError as exc:
-        if platform.system() != "Windows":
-            raise
-        winerr = getattr(exc, "winerror", None)
-        if winerr not in (5, 32):  # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION
-            raise
+    for attempt in range(2):
+        try:
+            os.replace(tmp_path, target)
+            return False
+        except OSError as exc:
+            if platform.system() != "Windows":
+                raise
+            if getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            if attempt == 0:
+                time.sleep(0.05)
 
     # Windows locks running .exe files against overwrite/delete, but allows same-volume rename.
-    ts = int(time.time())
+    ts_ns = time.time_ns()
     pid = os.getpid()
-    same_drive = bool(target.drive and STALE_DIR.drive and target.drive.lower() == STALE_DIR.drive.lower())
-    if same_drive:
-        STALE_DIR.mkdir(parents=True, exist_ok=True)
-        stale_path = STALE_DIR / f"{target.name}.{pid}.{ts}.old"
-    else:
-        stale_path = target.parent / f".{target.name}.pure.stale.{pid}.{ts}.old"
+    stale_dir = _stale_dir()
+    sibling_stale = target.parent / f".{target.name}.pure.stale.{pid}.{ts_ns}.old"
+    stale_path = sibling_stale
 
-    os.rename(target, stale_path)
+    same_drive = bool(target.drive and stale_dir.drive and target.drive.lower() == stale_dir.drive.lower())
+    moved = False
+    if same_drive:
+        try:
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            cand = stale_dir / f"{target.name}.{pid}.{ts_ns}.old"
+            os.rename(target, cand)
+            stale_path = cand
+            moved = True
+        except OSError:
+            moved = False
+    if not moved:
+        os.rename(target, stale_path)
+
     try:
-        os.replace(tmp_path, target)
+        _win_retry(lambda: os.replace(tmp_path, target))
     except Exception:
         try:
             os.rename(stale_path, target)
@@ -370,7 +399,7 @@ def parse_binary_sections(data: bytes) -> Tuple[str, str, dict[str, Tuple[int, i
                 raise RuntimeError(f"Unsupported PE machine: {hex(machine)}")
 
             opt_off = pe_off + 24
-            if opt_off + 32 > len(data) or opt_off + opt_hdr_size > len(data):
+            if opt_hdr_size < 32 or opt_off + 32 > len(data) or opt_off + opt_hdr_size > len(data):
                 raise RuntimeError("Truncated PE optional header")
             opt_magic = struct.unpack_from("<H", data, opt_off)[0]
             if opt_magic != 0x20B:
@@ -1400,7 +1429,8 @@ def doctor_check(
                 continue
 
             if info["state"] != "patched":
-                print(f"[WARN] {t}: UNPATCHED ({arch} @0x{info['offset']:x}) — run ./install.sh --repatch")
+                repatch_cmd = r".\install.ps1 -Repatch" if platform.system() == "Windows" else "./install.sh --repatch"
+                print(f"[WARN] {t}: UNPATCHED ({arch} @0x{info['offset']:x}) -- run {repatch_cmd}")
                 critical_issues += 1
             elif fmt == "macho" and platform.system() == "Darwin":
                 ident = extract_codesign_identifier(t)
@@ -1510,9 +1540,10 @@ def doctor_check(
         except OSError:
             is_repo_template = False
         if sibling_md.exists() and not is_repo_template:
+            reinstall_cmd = r".\install.ps1" if platform.system() == "Windows" else "./install.sh"
             print(
                 f"[WARN] Legacy {sibling_md} exists alongside agent.json and may shadow it! "
-                f"Move it into backups/ or re-run ./install.sh"
+                f"Move it into backups/ or re-run {reinstall_cmd}"
             )
 
     print("\n=== [3/4] Prompt Section Drift Check ===")
@@ -1573,6 +1604,15 @@ def doctor_check(
 
 
 def main() -> int:
+    if platform.system() == "Windows":
+        for stream in (sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                try:
+                    reconf(errors="replace")
+                except Exception:
+                    pass
+
     parser = argparse.ArgumentParser(
         description="Patch & diagnose Antigravity binaries for JSON Custom Main Agents"
     )

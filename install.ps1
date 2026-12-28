@@ -50,13 +50,43 @@ Options:
 }
 
 function Resolve-Python {
-    foreach ($cmd in @("python", "py")) {
+    foreach ($cmd in @("python", "python3", "py")) {
         $found = Get-Command $cmd -ErrorAction SilentlyContinue
-        if ($found -and $found.Source -notmatch "WindowsApps") {
-            return $found.Source
+        if (-not $found) { continue }
+        # Skip 0-byte Microsoft Store app execution alias stubs while allowing real Store Python installs
+        if ($found.Source -match "WindowsApps") {
+            try {
+                if ((Get-Item -LiteralPath $found.Source -Force).Length -eq 0) { continue }
+            } catch {
+                continue
+            }
+        }
+        $prefix = if ($cmd -eq "py") { @("-3") } else { @() }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $found.Source @prefix -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null
+            $ok = ($LASTEXITCODE -eq 0)
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($ok) {
+            return @{ Exe = $found.Source; Prefix = $prefix }
         }
     }
-    throw "Python 3 not found on PATH. Please install Python 3."
+    throw "Python 3.9+ not found on PATH. Please install Python 3."
+}
+
+function Invoke-Python {
+    param([string[]]$Arguments)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $PythonInfo.Exe @($PythonInfo.Prefix) -X utf8 @Arguments
+        $script:LastPythonExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 
 function Resolve-SelectedAgents([string[]]$Requested) {
@@ -83,16 +113,16 @@ function Resolve-SelectedAgents([string[]]$Requested) {
     return $selected
 }
 
-$PythonExe = Resolve-Python
-$SelectedAgents = Resolve-SelectedAgents $Agent
+$PythonInfo = Resolve-Python
+$SelectedAgents = @(Resolve-SelectedAgents $Agent)
 $TargetArgs = @()
 foreach ($t in $Target) {
     $TargetArgs += @("--target", $t)
 }
 
 if ($Status) {
-    & $PythonExe $Patcher "status" @TargetArgs
-    exit $LASTEXITCODE
+    Invoke-Python (@($Patcher, "status") + $TargetArgs)
+    exit $script:LastPythonExitCode
 }
 
 if ($Doctor) {
@@ -108,13 +138,13 @@ if ($Doctor) {
             }
         }
     }
-    & $PythonExe $Patcher "doctor" @TargetArgs @AgentJsonArgs
-    exit $LASTEXITCODE
+    Invoke-Python (@($Patcher, "doctor") + $TargetArgs + $AgentJsonArgs)
+    exit $script:LastPythonExitCode
 }
 
 if ($Repatch) {
-    & $PythonExe $Patcher "patch" @TargetArgs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Invoke-Python (@($Patcher, "patch") + $TargetArgs)
+    if ($script:LastPythonExitCode -ne 0) { exit $script:LastPythonExitCode }
     Write-Host ""
     Write-Host "[OK] Re-patch complete. Restart Antigravity Desktop App to reload."
     exit 0
@@ -125,8 +155,8 @@ $ts = Get-Date -Format "yyyyMMdd-HHmmss"
 
 if (-not $NoPatch) {
     Write-Host "[1/2] Unlocking JSON Custom Main Agent support in Antigravity binaries..."
-    & $PythonExe $Patcher "patch" @TargetArgs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Invoke-Python (@($Patcher, "patch") + $TargetArgs)
+    if ($script:LastPythonExitCode -ne 0) { exit $script:LastPythonExitCode }
 
     Write-Host ""
     Write-Host "[2/2] Installing native JSON agent(s): $($SelectedAgents -join ', ') ..."
@@ -162,8 +192,8 @@ if (-not $NoPatch) {
 
     Write-Host ""
     Write-Host "Running post-install health check (--doctor)..."
-    & $PythonExe $Patcher "doctor" @TargetArgs @InstalledJsons
-    $doctorExit = $LASTEXITCODE
+    Invoke-Python (@($Patcher, "doctor") + $TargetArgs + $InstalledJsons)
+    $doctorExit = $script:LastPythonExitCode
 
     Write-Host ""
     Write-Host "=========================================================="
@@ -180,12 +210,81 @@ if (-not $NoPatch) {
 $RenderPy = @'
 import glob, os, re, sys
 
-template_path, target_path, home_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+template_path, target_path, home_dir, agent_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9]?[+-]?)(?:\s+#.*)?$")
+TOP_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$")
+DOUBLE_QUOTED_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"(?:\s+#.*)?$')
+SINGLE_QUOTED_RE = re.compile(r"^'((?:[^']|'')*)'(?:\s+#.*)?$")
+
+
+def unquote_yaml_scalar(val: str) -> str:
+    val = val.strip()
+    m_dq = DOUBLE_QUOTED_RE.match(val)
+    if m_dq:
+        escapes = {'"': '"', "\\": "\\", "n": " ", "t": " "}
+        return re.sub(r'\\(["\\nt])', lambda m: escapes[m.group(1)], m_dq.group(1))
+    m_sq = SINGLE_QUOTED_RE.match(val)
+    if m_sq:
+        return m_sq.group(1).replace("''", "'")
+    return val
+
+
+def parse_frontmatter(fm: str) -> dict:
+    fields = {}
+    lines = fm.splitlines()
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        if not line.strip() or line[0] in (" ", "\t", "#"):
+            i += 1
+            continue
+        m = TOP_KEY_RE.match(line)
+        if not m:
+            i += 1
+            continue
+        key, rest = m.group(1), m.group(2).rstrip()
+        i += 1
+        if BLOCK_SCALAR_RE.match(rest):
+            block_lines = []
+            while i < n:
+                nxt = lines[i]
+                if not nxt.strip():
+                    block_lines.append("")
+                    i += 1
+                elif nxt[0] in (" ", "\t"):
+                    block_lines.append(nxt.strip())
+                    i += 1
+                else:
+                    break
+            fields[key] = re.sub(r"\s+", " ", " ".join(p for p in block_lines if p)).strip()
+        else:
+            parts = [rest] if rest else []
+            while i < n:
+                nxt = lines[i]
+                if not nxt.strip():
+                    j = i + 1
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    if j < n and lines[j][0] in (" ", "\t"):
+                        i = j
+                        continue
+                    break
+                if nxt[0] in (" ", "\t"):
+                    parts.append(nxt.strip())
+                    i += 1
+                else:
+                    break
+            fields[key] = re.sub(r"\s+", " ", unquote_yaml_scalar(" ".join(parts).strip())).strip()
+    return fields
+
+
 with open(template_path, "r", encoding="utf-8") as f:
     template = f.read()
 
 skill_globs = [
     os.path.join(home_dir, ".gemini", "antigravity", "builtin", "skills", "*", "SKILL.md"),
+    os.path.join(home_dir, ".gemini", "antigravity-cli", "builtin", "skills", "*", "SKILL.md"),
     os.path.join(home_dir, ".gemini", "config", "skills", "*", "SKILL.md"),
     os.path.join(home_dir, ".gemini", "config", "plugins", "*", "skills", "*", "SKILL.md"),
 ]
@@ -195,25 +294,23 @@ for pattern in skill_globs:
     for sk_path in sorted(glob.glob(pattern)):
         try:
             with open(sk_path, "r", encoding="utf-8") as sf:
-                raw = sf.read(4096)
+                raw = sf.read(16384).lstrip("\ufeff")
         except OSError:
             continue
         name = os.path.basename(os.path.dirname(sk_path))
         desc = "Antigravity skill"
-        m_front = re.match(r"^---\s*\n(.*?)\n---", raw, re.DOTALL)
+        m_front = re.match(r"^---[ \t]*\r?\n(.*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)", raw, re.DOTALL)
         if m_front:
-            fm = m_front.group(1)
-            m_name = re.search(r"^name:\s*(.+)$", fm, re.MULTILINE)
-            m_desc = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE)
-            if m_name:
-                name = m_name.group(1).strip().strip('"').strip("'")
-            if m_desc:
-                desc = m_desc.group(1).strip().strip('"').strip("'")
+            fm_fields = parse_frontmatter(m_front.group(1))
+            if fm_fields.get("name"):
+                name = fm_fields["name"]
+            if fm_fields.get("description"):
+                desc = fm_fields["description"]
         skills_by_name[name] = f"- {name} ({sk_path}): {desc}"
 
 skills_block = "\n".join(skills_by_name[k] for k in sorted(skills_by_name))
 if not skills_block:
-    skills_block = f"- agy-customizations ({os.path.join(home_dir, '.gemini/antigravity/builtin/skills/agy-customizations/SKILL.md')}): Antigravity Customization System reference."
+    skills_block = f"- agy-customizations ({os.path.join(home_dir, '.gemini', 'antigravity', 'builtin', 'skills', 'agy-customizations', 'SKILL.md')}): Antigravity Customization System reference."
 
 rule_globs = [
     os.path.join(home_dir, ".gemini", "config", "rules", "*.md"),
@@ -222,15 +319,14 @@ rule_globs = [
 rule_blocks = []
 for pattern in rule_globs:
     for r_path in sorted(glob.glob(pattern)):
-        norm = r_path.replace("\\", "/")
-        if "/ponytail/" in norm or norm.endswith(".local.md"):
+        if r_path.endswith(".local.md"):
             continue
         try:
             with open(r_path, "r", encoding="utf-8") as rf:
-                r_raw = rf.read().strip()
+                r_raw = rf.read().lstrip("\ufeff").strip()
         except OSError:
             continue
-        r_body = re.sub(r"^---\s*\n.*?\n---\s*\n", "", r_raw, count=1, flags=re.DOTALL).strip()
+        r_body = re.sub(r"^---[ \t]*\r?\n.*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)", "", r_raw, count=1, flags=re.DOTALL).strip()
         if r_body:
             rule_blocks.append(f"<RULE[{r_path}]>\n{r_body}\n</RULE[{r_path}]>")
 
@@ -245,28 +341,36 @@ rendered = (
 with open(target_path, "w", encoding="utf-8") as out:
     out.write(rendered)
 
-print(f"[OK] Installed legacy agent.md -> {target_path} ({len(skills_by_name)} skills, {len(rule_blocks)} active rules linked)")
+print(f"[OK] Installed legacy {agent_name} agent.md -> {target_path} ({len(skills_by_name)} skills, {len(rule_blocks)} active rules linked)")
 '@
 
-foreach ($a in $SelectedAgents) {
-    $MdTemplate = Join-Path $AgentsSrcDir "$a\agent.md"
-    if (-not (Test-Path $MdTemplate)) {
-        throw "Template not found: $MdTemplate"
-    }
-    $TargetDir = Join-Path $AgentsTargetRoot $a
-    $BackupSubdir = Join-Path $TargetDir "backups"
-    New-Item -ItemType Directory -Force -Path $BackupSubdir | Out-Null
+$TempRenderScript = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "antigravity-pure-render-$PID.py")
+try {
+    [System.IO.File]::WriteAllText($TempRenderScript, $RenderPy, [System.Text.UTF8Encoding]::new($false))
+    foreach ($a in $SelectedAgents) {
+        $MdTemplate = Join-Path $AgentsSrcDir "$a\agent.md"
+        if (-not (Test-Path $MdTemplate)) {
+            throw "Template not found: $MdTemplate"
+        }
+        $TargetDir = Join-Path $AgentsTargetRoot $a
+        $BackupSubdir = Join-Path $TargetDir "backups"
+        New-Item -ItemType Directory -Force -Path $BackupSubdir | Out-Null
 
-    $TargetMd = Join-Path $TargetDir "agent.md"
-    $TargetJson = Join-Path $TargetDir "agent.json"
-    if (Test-Path $TargetMd) {
-        Copy-Item -Path $TargetMd -Destination (Join-Path $BackupSubdir "agent.md.bak.$ts") -Force
+        $TargetMd = Join-Path $TargetDir "agent.md"
+        $TargetJson = Join-Path $TargetDir "agent.json"
+        if (Test-Path $TargetMd) {
+            Copy-Item -Path $TargetMd -Destination (Join-Path $BackupSubdir "agent.md.bak.$ts") -Force
+        }
+        if (Test-Path $TargetJson) {
+            Move-Item -Path $TargetJson -Destination (Join-Path $BackupSubdir "agent.json.bak.$ts") -Force
+        }
+        Invoke-Python @($TempRenderScript, $MdTemplate, $TargetMd, $env:USERPROFILE, $a)
+        if ($script:LastPythonExitCode -ne 0) { exit $script:LastPythonExitCode }
     }
-    if (Test-Path $TargetJson) {
-        Move-Item -Path $TargetJson -Destination (Join-Path $BackupSubdir "agent.json.bak.$ts") -Force
+} finally {
+    if (Test-Path $TempRenderScript) {
+        Remove-Item -Path $TempRenderScript -Force -ErrorAction SilentlyContinue
     }
-    $RenderPy | & $PythonExe - $MdTemplate $TargetMd $env:USERPROFILE
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 Write-Host ""
 Write-Host "[NOTE] Legacy -NoPatch mode does not include /compact, /swarm, /plan, or /goal."
